@@ -156,3 +156,32 @@ describe('v4 → v5 이관', () => {
         expect(store.getState().studentCount).toBe(7);
     });
 });
+
+describe('podiumPosition', () => {
+    it('기본값은 top이고 값이 없는 기존 저장본도 top으로 불러온다', async () => {
+        installLocalStorage({ 'class-seat-storage-v5': JSON.stringify({ state: { seats: [{ id: 'seat-1', num: 1, x: 1, y: 2 }] }, version: 5 }) });
+        const store = await loadStore();
+        expect(store.getState().podiumPosition).toBe('top');
+        expect(store.getState().seats).toHaveLength(1);
+    });
+
+    it('setPodiumPosition은 bottom을 저장하고 이상한 값은 top으로 바꾸며 좌석 좌표는 그대로다', async () => {
+        const ls = installLocalStorage();
+        const store = await loadStore();
+        store.getState().resetLayout(8);
+        const before = JSON.stringify(store.getState().seats);
+        store.getState().setPodiumPosition('bottom');
+        expect(store.getState().podiumPosition).toBe('bottom');
+        expect(JSON.stringify(store.getState().seats)).toBe(before);
+        expect(JSON.parse(ls.getItem('class-seat-storage-v5')).state.podiumPosition).toBe('bottom');
+        store.getState().setPodiumPosition('???');
+        expect(store.getState().podiumPosition).toBe('top');
+    });
+
+    it('저장된 bottom은 새로 불러와도 유지되고, 깨진 값은 top이 된다', async () => {
+        installLocalStorage({ 'class-seat-storage-v5': JSON.stringify({ state: { podiumPosition: 'bottom' }, version: 5 }) });
+        expect((await loadStore()).getState().podiumPosition).toBe('bottom');
+        installLocalStorage({ 'class-seat-storage-v5': JSON.stringify({ state: { podiumPosition: 42 }, version: 5 }) });
+        expect((await loadStore()).getState().podiumPosition).toBe('top');
+    });
+});

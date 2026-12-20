@@ -1,41 +1,51 @@
-import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
-import { DndContext, closestCenter, PointerSensor, useSensor, useSensors } from '@dnd-kit/core';
-import { SortableContext, rectSortingStrategy } from '@dnd-kit/sortable';
+import React, { useState, useEffect, useMemo, useRef, useCallback, useLayoutEffect } from 'react';
+import Podium from '../components/seat/Podium';
+import { DndContext, closestCenter, pointerWithin, PointerSensor, useSensor, useSensors } from '@dnd-kit/core';
+import { SortableContext } from '@dnd-kit/sortable';
 import { Link } from 'react-router-dom';
-import {
-    Wand2, Monitor, LayoutGrid, Users,
-    Settings, CircleHelp, Sparkles, Database, Lock, RotateCcw,
-    Layers, History, RefreshCw, Scissors, CloudUpload, CloudDownload, Image as ImageIcon,
-    Loader2, X, ChevronRight, CheckCircle2, BookOpen, Volume2, VolumeX,
-    KeyRound, AlertTriangle, ArrowUpToLine, ArrowDownToLine, Ban
-} from 'lucide-react';
-import confetti from 'canvas-confetti';
-import { motion as Motion, useAnimation, AnimatePresence } from 'framer-motion';
+import { Loader2, X, Lock, ChevronRight } from 'lucide-react';
+import { motion as Motion, useAnimation, AnimatePresence, useReducedMotion } from 'framer-motion';
 import html2canvas from 'html2canvas';
 
 import { SeatCard } from '../components/seat/SeatCard';
+import SplatCountdown from '../components/effects/SplatCountdown';
+import CelebrationLayer from '../components/effects/CelebrationLayer';
 import { HelpModal } from '../components/HelpModal';
+import RuleCheckPanel from '../components/RuleCheckPanel';
 import { api, ApiError, SettingsModal, DataSourceCard, PLATFORM } from '@platform';
 import { buildRules, summarizeNoteRules } from '../lib/noteParser';
 import { toast } from '../lib/toastStore';
 import { useSeatLogic } from '../hooks/useSeatLogic';
 import { useStore } from '../store';
 import { cn } from '../lib/utils';
+import { RollingNumber } from '../components/ui/RollingNumber';
+import { ThemeIconToggle } from '../components/ui/ThemeToggle';
+import { PodiumToggle } from '../components/ui/PodiumToggle';
+import { toViewPosition, computeStageLayout } from '../lib/viewTransform';
 
-const SOUND_URLS = {
-    firework: 'https://actions.google.com/sounds/v1/science_fiction/firework_rocket_launch.ogg',
-    pop: 'https://actions.google.com/sounds/v1/cartoon/pop.ogg',
-    success: 'https://actions.google.com/sounds/v1/human_voices/applause_moderate.ogg',
-};
+import * as sfx from '../components/effects/sfx';
 
 const IS_LOCAL = PLATFORM === 'local';
+
+// 좌석 한 칸의 표시 크기와 화면 맞춤 여백(좌표 데이터는 그대로, 표시 배율만 바꾼다)
+const SEAT_W = 105;
+const SEAT_H = 85;
+const STAGE_PAD = 32;
+const DESK_H = 112;
+const TOP_PAD = 20;
+const DESK_GAP = 28;
+const MAX_SCALE = 1.75;
+const MIN_SCALE = 0.3;
+const MARGIN = 32;
+const SEAT_SIZE = { w: SEAT_W, h: SEAT_H };
+const STAGE_CONST = { topPad: TOP_PAD, deskH: DESK_H, deskGap: DESK_GAP, stagePad: STAGE_PAD };
 
 // 플랫폼별 안내 문구
 const TEXT = IS_LOCAL ? {
     loadFail: '엑셀 데이터를 불러오지 못했어요. 잠시 뒤 다시 시도해 주세요.',
     reloaded: (n) => `엑셀을 다시 불러왔어요 · 학생 ${n}명`,
     emptyStudents: '학생 명단이 비어 있어요. 학생명렬.xlsx에 학생을 입력한 뒤 시트 다시 불러오기를 눌러 주세요.',
-    reloadTitle: '학생명렬.xlsx에서 학생 명렬과 hidden 규칙을 다시 읽어 와요',
+    reloadTitle: '학생명렬.xlsx에서 학생 명렬과 히든 시트 규칙을 다시 읽어 와요',
     saved: (name) => (name ? `'${name}' 탭으로 자리배치_기록.xlsx에 저장했어요` : '자리배치_기록.xlsx에 저장했어요'),
     saveFail: '기록을 저장하지 못했어요. 잠시 뒤 다시 시도해 주세요.',
     saveButton: '기록저장',
@@ -45,7 +55,7 @@ const TEXT = IS_LOCAL ? {
     loadFail: '시트 데이터를 불러오지 못했어요. 잠시 뒤 다시 시도해 주세요.',
     reloaded: (n) => `시트를 다시 불러왔어요 · 학생 ${n}명`,
     emptyStudents: '학생 명단이 비어 있어요. 설정에서 시트를 연결해 주세요.',
-    reloadTitle: '시트에서 학생 명렬과 hidden 규칙을 다시 읽어 와요',
+    reloadTitle: '시트에서 학생 명렬과 히든 시트 규칙을 다시 읽어 와요',
     saved: (name) => (name ? `'${name}' 시트에 저장했어요` : '시트에 저장했어요'),
     saveFail: '시트에 저장하지 못했어요. 잠시 뒤 다시 시도해 주세요.',
     saveButton: '시트저장',
@@ -54,6 +64,41 @@ const TEXT = IS_LOCAL ? {
 };
 
 const errorMessage = (e, fallback) => (e instanceof ApiError ? e.message : fallback);
+
+// 좌석 표시 배율로 드래그 이동량을 보정한다(화면 픽셀 → 좌석 좌표 단위)
+const makeScaleModifier = (scale) => ({ transform }) => ({
+    ...transform,
+    x: transform.x / scale,
+    y: transform.y / scale,
+});
+
+// 배율된 캔버스에서는 포인터 아래의 좌석을 우선으로 드롭 대상을 잡는다
+const collisionDetection = (args) => {
+    const hits = pointerWithin(args);
+    return hits.length > 0 ? hits : closestCenter(args);
+};
+
+// 다른 좌석이 밀려나지 않게 한다(드롭하면 두 좌석이 서로 바뀐다)
+const noShiftStrategy = () => null;
+
+const OPTION_ROWS = [
+    { label: '덮개 효과', key: 'isCoverEffect' },
+    { label: '이전 자리 안앉기', key: 'avoidPrevSeat' },
+    { label: '이전 짝궁 안만나기', key: 'avoidPrevPartner' },
+    { label: '자동 남녀 배치', key: 'autoGenderMix' },
+    { label: '효과음 켜기', key: 'isSoundEnabled' },
+];
+
+const NOTE_GROUPS = [
+    { key: 'first', label: '맨앞' },
+    { key: 'front', label: '앞자리' },
+    { key: 'preferBack', label: '뒷자리 선호' },
+    { key: 'noBack', label: '뒷줄 제외' },
+    { key: 'pairs', label: '희망짝' },
+];
+
+// 좌석 카드 이름 아래에 보일 한 단어(우선순위 순)
+const SEAT_NOTE_LABEL = { first: '맨앞', front: '앞자리', noBack: '뒷줄 제외', preferBack: '뒷자리', pairs: '짝 희망' };
 
 export default function MainPage() {
     const [students, setStudents] = useState([]);
@@ -67,64 +112,33 @@ export default function MainPage() {
     const [historyList, setHistoryList] = useState([]);
     const [showHelpModal, setShowHelpModal] = useState(false);
     const [showSettingsModal, setShowSettingsModal] = useState(false);
+    const [showRuleCheck, setShowRuleCheck] = useState(false);
+    const [ruleCheck, setRuleCheck] = useState(null); // 마지막 '새 자리 배치'의 solver 결과 전체
     const [countdown, setCountdown] = useState(null);
+    const [celebrate, setCelebrate] = useState(0); // 캐릭터 축하 연출 트리거(숫자가 늘 때마다 재생)
+    const [viewport, setViewport] = useState({ w: 0, h: 0 });
 
-    const canvasRef = useRef(null);
+    const stageRef = useRef(null);
+    const viewportRef = useRef(null);
     const mainControls = useAnimation();
-    const soundsRef = useRef(null);
-    const audioCtxRef = useRef(null);
+    const reduceMotion = useReducedMotion();
 
     const {
         seats, studentCount, assignments, setAssignments, commitArrangement, fixedSeats, toggleFixedSeat,
         seatDesignations, toggleDesignation, selectedSeatId, setSelectedSeatId, resetLayout,
-        options, setOptions, uncoveredSeats, revealSeat, resetUncovered
+        options, setOptions, uncoveredSeats, revealSeat, resetUncovered,
+        podiumPosition, setPodiumPosition
     } = useStore();
 
     const { solveArrangement } = useSeatLogic();
     // 로컬판은 설정이 없으므로 항상 '설정됨'. 엑셀 파일 문제는 불러오기 오류 배너가 알려 준다.
     const configured = IS_LOCAL || api.isConfigured();
 
-    // --- 사운드: 처음 재생할 때 만들고 계속 재사용 ---
-    const playBeep = () => {
-        try {
-            if (!audioCtxRef.current) {
-                const Ctx = window.AudioContext || window.webkitAudioContext;
-                if (!Ctx) return;
-                audioCtxRef.current = new Ctx();
-            }
-            const context = audioCtxRef.current;
-            if (context.state === 'suspended') context.resume();
-            const oscillator = context.createOscillator();
-            const gainNode = context.createGain();
-            oscillator.type = 'sine';
-            oscillator.frequency.setValueAtTime(880, context.currentTime);
-            gainNode.gain.setValueAtTime(0.1, context.currentTime);
-            gainNode.gain.exponentialRampToValueAtTime(0.01, context.currentTime + 0.1);
-            oscillator.connect(gainNode);
-            gainNode.connect(context.destination);
-            oscillator.start();
-            oscillator.stop(context.currentTime + 0.1);
-        } catch (e) {
-            console.error('Beep failed', e);
-        }
-    };
-
-    const playSound = (type) => {
+    // --- 사운드: 앱에 넣은 Pixabay MP3. 종류: countdown / impact / charPop / cheer / trailerStart(배경음) ---
+    const playSound = (type, arg) => {
         // 기존 저장 데이터에 isSoundEnabled가 없으면(undefined) 켜진 것으로 본다
         if (useStore.getState().options?.isSoundEnabled === false) return;
-        if (type === 'beep') {
-            playBeep();
-            return;
-        }
-        if (!soundsRef.current) {
-            soundsRef.current = {};
-        }
-        if (!soundsRef.current[type]) {
-            soundsRef.current[type] = new Audio(SOUND_URLS[type]);
-        }
-        const sound = soundsRef.current[type];
-        sound.currentTime = 0;
-        sound.play().catch((e) => console.error('Sound play failed:', e));
+        sfx[type]?.(arg);
     };
 
     // --- 데이터 불러오기(처음, 설정 저장 뒤, 다시 시도에서 공용) ---
@@ -191,7 +205,43 @@ export default function MainPage() {
         setAssignments(initialMap);
     }, [students, seats, assignments, dataLoading, setAssignments]);
 
+    // --- 화면 맞춤: 캔버스 영역 크기를 지켜보며 배율만 계산한다 ---
+    useLayoutEffect(() => {
+        const el = viewportRef.current;
+        if (!el) return undefined;
+        const measure = () => setViewport({ w: el.clientWidth, h: el.clientHeight });
+        measure();
+        if (typeof ResizeObserver === 'undefined') {
+            window.addEventListener('resize', measure);
+            return () => window.removeEventListener('resize', measure);
+        }
+        const ro = new ResizeObserver(measure);
+        ro.observe(el);
+        return () => ro.disconnect();
+    }, []);
+
+    // 화면 표시용 무대 계산. 좌표 데이터는 건드리지 않고, 교탁 아래 모드에서는 180° 회전한 위치에 그린다.
+    const stage = useMemo(
+        () => computeStageLayout(seats, SEAT_SIZE, podiumPosition, STAGE_CONST),
+        [seats, podiumPosition],
+    );
+    const viewPos = useMemo(() => {
+        const map = {};
+        seats.forEach((seat) => {
+            const p = toViewPosition(seat, stage.bounds, podiumPosition, SEAT_SIZE);
+            map[seat.id] = { left: p.x + stage.offX, top: p.y + stage.offY };
+        });
+        return map;
+    }, [seats, stage, podiumPosition]);
+
+    const scale = useMemo(() => {
+        if (!viewport.w || !viewport.h) return 1;
+        const s = Math.min((viewport.w - MARGIN * 2) / stage.w, (viewport.h - MARGIN * 2) / stage.h);
+        return Math.max(MIN_SCALE, Math.min(MAX_SCALE, s));
+    }, [viewport, stage]);
+
     const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 5 } }));
+    const dndModifiers = useMemo(() => [makeScaleModifier(scale)], [scale]);
 
     const handleDragEnd = (event) => {
         const { active, over } = event;
@@ -202,6 +252,7 @@ export default function MainPage() {
             if (target) newMap[active.id] = target; else delete newMap[active.id];
             if (source) newMap[over.id] = source; else delete newMap[over.id];
             setAssignments(newMap);
+            setRuleCheck(null); // 손으로 바꾼 배치는 점검 결과와 달라진다
         }
     };
 
@@ -219,21 +270,27 @@ export default function MainPage() {
             setLoading(true);
             resetUncovered();
 
+            // 0. 영화 트레일러 배경음(추첨 시작부터 깔고, 연출 뒤 서서히 줄인다)
+            // 효과음이 꺼져 있으면 배경음도 틀지 않는다
+            const trailerId = useStore.getState().options?.isSoundEnabled === false ? null : sfx.trailerStart();
+
             // 1. 카운트다운
             for (let i = 3; i > 0; i--) {
                 setCountdown(i);
-                playSound('beep');
+                playSound('countdown', i);
                 await new Promise((r) => setTimeout(r, 800));
             }
             setCountdown(null);
-            playSound('success');
+            playSound('impact');
 
-            // 2. 화면 흔들림
-            mainControls.start({
-                x: [-20, 20, -20, 20, -10, 10, -5, 5, 0],
-                rotate: [-2, 2, -2, 2, -1, 1, 0],
-                transition: { duration: 0.6, ease: 'easeInOut' }
-            });
+            // 2. 화면 흔들림(모션 줄이기 설정이면 건너뜀)
+            if (!reduceMotion) {
+                mainControls.start({
+                    x: [-14, 14, -10, 10, -5, 5, 0],
+                    y: [10, -14, 8, -10, 4, -4, 0],
+                    transition: { duration: 0.5, ease: 'easeInOut' }
+                });
+            }
 
             // 카운트다운 중 바뀐 값을 반영하려고 최신 상태를 읽는다
             const st = useStore.getState();
@@ -252,45 +309,29 @@ export default function MainPage() {
                 options: st.options
             });
             commitArrangement(result.assignments);
+            setRuleCheck(result);
 
             if (result.unplaced?.length > 0) {
                 toast.warning(`${result.unplaced.length}명이 좌석 부족으로 배치되지 않았어요`);
             }
-            if (result.unmet?.length > 0) {
-                toast.info(`조건 ${result.unmet.length}개는 최선을 다했지만 지키지 못했어요`);
+            const kept = result.satisfied?.length ?? 0;
+            const missed = result.unmet?.length ?? 0;
+            const asked = kept + missed;
+            if (asked > 0) {
+                if (missed === 0) toast.success(`요청 ${asked}개를 모두 지켰어요`);
+                else toast.info(`요청 ${asked}개 중 ${kept}개를 지켰어요 · 규칙 점검에서 확인`);
             }
 
-            // 3. 폭죽
-            const count = 200;
-            const defaults = { origin: { y: 0.7 }, zIndex: 1000 };
-            const fire = (particleRatio, opts) => {
-                confetti({ ...defaults, ...opts, particleCount: Math.floor(count * particleRatio) });
-            };
-            fire(0.25, { spread: 26, startVelocity: 55 });
-            fire(0.2, { spread: 60 });
-            fire(0.35, { spread: 100, decay: 0.91, scalar: 0.8 });
-            fire(0.1, { spread: 120, startVelocity: 25, decay: 0.92, scalar: 1.2 });
-            fire(0.1, { spread: 120, startVelocity: 45 });
-
-            setTimeout(() => {
-                confetti({ ...defaults, particleCount: 150, angle: 60, spread: 55, origin: { x: 0 } });
-                confetti({ ...defaults, particleCount: 150, angle: 120, spread: 55, origin: { x: 1 } });
-                playSound('firework');
-            }, 200);
-
-            setTimeout(() => {
-                confetti({
-                    ...defaults,
-                    particleCount: 50,
-                    scalar: 2,
-                    shapes: ['circle'],
-                    colors: ['#ff0000', '#00ff00', '#0000ff', '#ffff00', '#ff00ff'],
-                    origin: { y: 0.5 }
-                });
-                playSound('pop');
-            }, 500);
+            // 3. 캐릭터 축하 연출(모션 줄이기 설정이면 컴포넌트가 약식으로 보여 준다)
+            setCelebrate((n) => n + 1);
+            setTimeout(() => playSound('charPop', 0), 100);
+            setTimeout(() => playSound('charPop', 1), 300);
+            setTimeout(() => playSound('charPop', 2), 500);
+            setTimeout(() => playSound('cheer'), 1400);
+            if (trailerId !== null) setTimeout(() => sfx.trailerFadeOut(trailerId, 2000), 5000);
         } catch (err) {
             console.error(err);
+            sfx.trailerStop(0); // 오류가 나면 배경음을 바로 끈다
             toast.error('배치 중 오류가 발생했어요. 다시 시도해 주세요.');
         } finally {
             setCountdown(null);
@@ -299,19 +340,23 @@ export default function MainPage() {
     };
 
     const handleSaveAsImage = async () => {
-        if (!canvasRef.current) return;
+        if (!stageRef.current) return;
         try {
             setActionLoading('image');
-            const canvas = await html2canvas(canvasRef.current, {
-                backgroundColor: '#ffffff',
+            const canvas = await html2canvas(stageRef.current, {
+                backgroundColor: '#EFEDE8',
                 scale: 2,
                 useCORS: true,
-                logging: false
+                logging: false,
+                width: stage.w,
+                height: stage.h,
+                // 화면 맞춤 배율은 저장 이미지에 넣지 않는다(원래 크기로 그린다)
+                onclone: (_doc, el) => { el.style.transform = 'none'; },
             });
             const imageData = canvas.toDataURL('image/png');
             const now = new Date();
             const dateStr = `${now.getMonth() + 1}${now.getDate()}_${now.getHours()}${now.getMinutes()}`;
-            const fileName = `자리배치_${dateStr}.png`;
+            const fileName = `자리배치${podiumPosition === 'bottom' ? '_교탁아래' : ''}_${dateStr}.png`;
 
             const link = document.createElement('a');
             link.style.display = 'none';
@@ -381,6 +426,7 @@ export default function MainPage() {
                 return;
             }
             setAssignments(newAssignments);
+            setRuleCheck(null);
             setShowHistory(false);
             if (missed > 0) toast.warning(`'${sheetName}' 배치를 불러왔어요 · ${missed}명은 지금 명단에 없어 비워 뒀어요`);
             else toast.success(`'${sheetName}' 배치를 불러왔어요`);
@@ -394,21 +440,18 @@ export default function MainPage() {
 
     // 특이사항(학생 명렬의 details)만 요약한다. hidden 시트 규칙은 넣지 않는다.
     const noteSummary = useMemo(() => summarizeNoteRules(students), [students]);
-    const noteGroups = [
-        { key: 'first', label: '맨앞', icon: ArrowUpToLine, tone: 'red' },
-        { key: 'front', label: '앞자리', icon: RefreshCw, tone: 'blue' },
-        { key: 'preferBack', label: '뒷자리 선호', icon: ArrowDownToLine, tone: 'emerald' },
-        { key: 'noBack', label: '뒷줄 제외', icon: Ban, tone: 'amber' },
-        { key: 'pairs', label: '희망짝', icon: Scissors, tone: 'pink' },
-    ];
-    const TONES = {
-        red: ['text-red-600', 'border-red-100'],
-        blue: ['text-blue-500', 'border-blue-100'],
-        emerald: ['text-emerald-600', 'border-emerald-100'],
-        amber: ['text-amber-600', 'border-amber-100'],
-        pink: ['text-pink-500', 'border-pink-100'],
-    };
-    const hasNotes = noteGroups.some((g) => (noteSummary[g.key] || []).length > 0);
+    const hasNotes = NOTE_GROUPS.some((g) => (noteSummary[g.key] || []).length > 0);
+    // 이름 → 좌석 카드에 붙일 한 단어
+    const seatNoteByName = useMemo(() => {
+        const map = new Map();
+        ['first', 'front', 'noBack', 'preferBack', 'pairs'].forEach((key) => {
+            (noteSummary[key] || []).forEach((item) => {
+                const name = String(item).split('·')[0];
+                if (!map.has(name)) map.set(name, SEAT_NOTE_LABEL[key]);
+            });
+        });
+        return map;
+    }, [noteSummary]);
 
     const stats = useMemo(() => ({
         total: students.length,
@@ -418,240 +461,250 @@ export default function MainPage() {
     }), [students, fixedSeats]);
 
     const selectedStudent = assignments[selectedSeatId];
+    const selectedSeat = seats.find((s) => s.id === selectedSeatId);
     const seatMismatch = !dataLoading && !loadError && students.length > 0 && seats.length !== students.length;
 
+    const satisfiedCount = ruleCheck ? (ruleCheck.satisfied?.length ?? 0) : 0;
+    const unmetCount = ruleCheck ? (ruleCheck.unmet?.length ?? 0) : 0;
+    const ruleTotal = satisfiedCount + unmetCount;
+
+    const emptyCanvas = !dataLoading && seats.length === 0;
+
     return (
-        <div className="h-screen flex flex-col bg-gray-50 overflow-hidden font-sans select-none">
+        <div className="flex h-screen flex-col overflow-hidden bg-paper font-sans select-none">
             <HelpModal isOpen={showHelpModal} onClose={() => setShowHelpModal(false)} />
             {showSettingsModal && <SettingsModal onClose={() => setShowSettingsModal(false)} onSaved={loadData} />}
+            <RuleCheckPanel open={showRuleCheck} onClose={() => setShowRuleCheck(false)} result={ruleCheck} />
 
-            <header className="h-14 bg-white border-b flex items-center justify-between px-6 shrink-0 shadow-sm z-30">
-                <div className="flex items-center gap-2">
-                    <Monitor className="text-primary w-5 h-5" />
-                    <h1 className="font-bold text-lg bg-gradient-to-r from-blue-600 to-indigo-600 bg-clip-text text-transparent">
-                        ClassSeat Manager
-                    </h1>
+            <header className="z-30 flex h-16 shrink-0 items-center justify-between px-6">
+                <div className="flex items-baseline gap-3">
+                    <h1 className="text-[28px] font-extrabold leading-none tracking-tight">ClassSeat</h1>
+                    {students.length > 0 && (
+                        <span className="text-[14px] font-normal text-ink-3">학생 <RollingNumber value={students.length} className="font-semibold text-ink-2" />명</span>
+                    )}
                 </div>
-                <div className="flex items-center gap-3 text-gray-500 text-sm">
-                    <button
-                        onClick={() => setShowHelpModal(true)}
-                        className="flex items-center gap-1 hover:text-blue-600 hover:bg-blue-50 px-3 py-2 rounded-lg transition-all font-bold"
-                    >
-                        <BookOpen size={16} /> 사용법
-                    </button>
-                    <button
-                        onClick={() => setShowSettingsModal(true)}
-                        className="flex items-center gap-1 hover:text-indigo-600 hover:bg-indigo-50 px-3 py-2 rounded-lg transition-all font-bold"
-                    >
-                        <Settings size={16} /> 설정
-                    </button>
+                <div className="flex items-center gap-1">
+                    <ThemeIconToggle className="mr-1" />
+                    <button type="button" onClick={() => setShowHelpModal(true)} className="btn-text">사용법</button>
+                    <button type="button" onClick={() => setShowSettingsModal(true)} className="btn-text">설정</button>
                 </div>
             </header>
 
             {/* 상태 배너: 설정 전 / 불러오기 오류 / 좌석 수 불일치 */}
             {!configured && (
-                <div role="status" className="shrink-0 px-6 py-3 bg-gradient-to-r from-indigo-600 to-blue-600 text-white flex items-center justify-between gap-4 z-20">
-                    <div className="flex items-center gap-3 text-sm font-bold">
-                        <KeyRound size={18} /> 시작하려면 설정에서 웹앱 주소와 토큰을 입력하세요
-                    </div>
-                    <button type="button" onClick={() => setShowSettingsModal(true)} className="px-4 py-1.5 bg-white text-indigo-700 rounded-xl font-black text-xs hover:bg-indigo-50 transition-all active:scale-95 flex items-center gap-1.5">
-                        <Settings size={14} /> 설정 열기
-                    </button>
+                <div role="status" className="band band-info shrink-0">
+                    <span>시작하려면 설정에서 웹앱 주소와 토큰을 입력하세요.</span>
+                    <button type="button" onClick={() => setShowSettingsModal(true)} className="btn-text">설정 열기</button>
                 </div>
             )}
             {configured && loadError && (
-                <div role="alert" className="shrink-0 px-6 py-3 bg-red-50 border-b-2 border-red-200 text-red-800 flex items-center justify-between gap-4 z-20">
-                    <div className="flex items-center gap-3 text-sm font-bold">
-                        <AlertTriangle size={18} className="shrink-0" /> {loadError}
-                    </div>
-                    <div className="flex items-center gap-2 shrink-0">
-                        <button type="button" onClick={loadData} disabled={dataLoading} className="px-4 py-1.5 bg-red-600 text-white rounded-xl font-black text-xs hover:bg-red-700 transition-all active:scale-95 flex items-center gap-1.5 disabled:opacity-50">
-                            <RefreshCw size={14} className={dataLoading ? 'animate-spin' : ''} /> 다시 시도
+                <div role="alert" className="band band-danger shrink-0">
+                    <span>{loadError}</span>
+                    <div className="flex shrink-0 items-center gap-1">
+                        <button type="button" onClick={loadData} disabled={dataLoading} className="btn-text">
+                            {dataLoading && <Loader2 size={14} className="animate-spin" />}다시 시도
                         </button>
-                        <button type="button" onClick={() => setShowSettingsModal(true)} className="px-4 py-1.5 bg-white text-red-700 border border-red-200 rounded-xl font-black text-xs hover:bg-red-100 transition-all active:scale-95 flex items-center gap-1.5">
-                            <Settings size={14} /> 설정
-                        </button>
+                        <button type="button" onClick={() => setShowSettingsModal(true)} className="btn-text">설정</button>
                     </div>
                 </div>
             )}
             {seatMismatch && (
-                <div role="status" className="shrink-0 px-6 py-3 bg-amber-50 border-b-2 border-amber-200 text-amber-900 flex items-center justify-between gap-4 z-20">
-                    <div className="flex items-center gap-3 text-sm font-bold">
-                        <AlertTriangle size={18} className="shrink-0" /> 학생 {students.length}명 / 좌석 {seats.length}석
-                    </div>
-                    <button type="button" onClick={() => { resetLayout(students.length); toast.success(`좌석을 ${students.length}석으로 다시 만들었어요`); }} className="px-4 py-1.5 bg-amber-500 text-white rounded-xl font-black text-xs hover:bg-amber-600 transition-all active:scale-95 shrink-0">
+                <div role="status" className="band band-warn shrink-0">
+                    <span>학생 {students.length}명 · 좌석 {seats.length}석으로 서로 달라요.</span>
+                    <button
+                        type="button"
+                        onClick={() => { resetLayout(students.length); toast.success(`좌석을 ${students.length}석으로 다시 만들었어요`); }}
+                        className="btn-text"
+                    >
                         학생 수에 맞게 좌석 다시 만들기
                     </button>
                 </div>
             )}
 
-            <div className="flex flex-1 overflow-hidden">
-                <aside className="w-72 bg-white border-r flex flex-col p-4 gap-6 shrink-0 shadow-inner z-20 overflow-y-auto">
-                    {/* 데이터 출처 안내(웹: 시트 복사, 로컬: 엑셀 파일) */}
-                    <DataSourceCard />
+            <div className="flex min-h-0 flex-1 flex-col overflow-hidden md:flex-row">
+                <aside className="z-20 flex max-h-[44vh] w-full shrink-0 flex-col overflow-y-auto px-4 py-4 md:max-h-none md:w-[312px]">
+                    <section className="panel-section">
+                        <button
+                            type="button"
+                            onClick={handleShuffle}
+                            disabled={loading || dataLoading}
+                            className="btn btn-primary btn-lg btn-block"
+                        >
+                            {loading && <Loader2 size={16} className="animate-spin" />}
+                            {loading ? '배치 중…' : '새 자리 배치'}
+                        </button>
+                    </section>
 
-                    <section>
-                        <h3 className="text-xs font-bold text-gray-400 uppercase mb-3 flex items-center gap-2 tracking-widest">
-                            <Sparkles size={14} className="text-indigo-500" /> 메인 메뉴
-                        </h3>
-                        <div className="space-y-2">
-                            <button
-                                onClick={handleShuffle}
-                                disabled={loading || dataLoading}
-                                className="w-full py-3 bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-700 hover:to-indigo-700 text-white rounded-xl font-bold flex items-center justify-center gap-3 shadow-lg shadow-blue-100 transition-all active:scale-[0.98] disabled:opacity-50"
-                            >
-                                <Wand2 size={20} className={loading ? "animate-spin" : ""} /> {loading ? "배치 중..." : "새 자리 배치"}
-                            </button>
-                            <div className="grid grid-cols-2 gap-2">
-                                <Link to="/layout" className="flex-1 py-2 bg-gray-50 hover:bg-gray-100 text-gray-700 border border-gray-200 rounded-lg font-bold text-xs flex items-center justify-center gap-2 transition-colors">
-                                    <LayoutGrid size={14} /> 레이아웃
+                    <section className="panel-section list-group">
+                        <h2 className="panel-title">배치 보조</h2>
+                        <ul className="-mx-4 divide-y-[.5px] divide-line">
+                            <li>
+                                <Link to="/layout" className="list-row">
+                                    <span>레이아웃</span>
+                                    <ChevronRight size={16} strokeWidth={2} className="text-ink-3" aria-hidden="true" />
                                 </Link>
+                            </li>
+                            <li>
                                 <button
-                                    onClick={() => { if (window.confirm('배치와 고정·지정 설정을 모두 초기화할까요?')) resetLayout(students.length || studentCount); }}
-                                    className="flex-1 py-2 bg-gray-50 hover:bg-gray-100 text-gray-400 rounded-lg font-bold text-xs flex items-center justify-center gap-2 border border-transparent"
+                                    type="button"
+                                    onClick={() => {
+                                        if (window.confirm('배치와 고정·지정 설정을 모두 초기화할까요?')) {
+                                            resetLayout(students.length || studentCount);
+                                            setRuleCheck(null);
+                                        }
+                                    }}
+                                    className="list-row"
                                 >
-                                    <RotateCcw size={14} /> 초기화
+                                    <span>초기화</span>
                                 </button>
-                            </div>
-                        </div>
+                            </li>
+                            <li>
+                                <button
+                                    type="button"
+                                    onClick={() => setShowRuleCheck(true)}
+                                    disabled={!ruleCheck}
+                                    title={ruleCheck ? '마지막 배치에서 지킨 요청과 못 지킨 요청을 확인해요' : '새 자리 배치를 하면 점검할 수 있어요'}
+                                    className="list-row"
+                                >
+                                    <span>규칙 점검</span>
+                                    <span className="flex items-center gap-1.5">
+                                        {ruleCheck && ruleTotal > 0 && (
+                                            <span className={cn('text-[15px] font-bold', unmetCount > 0 ? 'text-warn' : 'text-ok')}>
+                                                <RollingNumber value={satisfiedCount} />/{ruleTotal}
+                                            </span>
+                                        )}
+                                        <ChevronRight size={16} strokeWidth={2} className="text-ink-3" aria-hidden="true" />
+                                    </span>
+                                </button>
+                            </li>
+                        </ul>
                     </section>
 
-                    {/* --- Save & Load Section --- */}
-                    <section className="bg-indigo-50/50 p-3 rounded-2xl border border-indigo-100/50">
-                        <h3 className="text-xs font-bold text-indigo-400 uppercase mb-3 flex items-center gap-2 tracking-widest">
-                            <Database size={14} /> 데이터 관리
-                        </h3>
-                        <div className="grid grid-cols-1 gap-2">
-                            <button
-                                type="button"
-                                onClick={handleReloadSheet}
-                                disabled={dataLoading || !!actionLoading}
-                                title={TEXT.reloadTitle}
-                                className="w-full py-2 bg-white text-gray-700 border border-gray-200 rounded-lg font-bold text-xs flex items-center justify-center gap-2 hover:bg-gray-50 transition-all shadow-sm active:scale-95 disabled:opacity-50"
-                            >
-                                <RefreshCw size={14} className={cn("text-indigo-500", dataLoading && "animate-spin")} />
-                                {dataLoading ? '불러오는 중…' : '시트 다시 불러오기'}
-                            </button>
-                            <button
-                                onClick={handleSaveAsImage}
-                                disabled={!!actionLoading}
-                                className="w-full py-2 bg-white text-gray-700 border border-gray-200 rounded-lg font-bold text-xs flex items-center justify-center gap-2 hover:bg-gray-50 transition-all shadow-sm active:scale-95"
-                            >
-                                {actionLoading === 'image' ? <Loader2 size={14} className="animate-spin" /> : <ImageIcon size={14} className="text-blue-500" />}
-                                이미지로 저장
-                            </button>
-                            <div className="grid grid-cols-2 gap-2">
+                    <section className="panel-section list-group">
+                        <h2 className="panel-title">데이터</h2>
+                        <ul className="-mx-4 divide-y-[.5px] divide-line">
+                            <li>
                                 <button
-                                    onClick={handleSaveToSheet}
-                                    disabled={!!actionLoading}
-                                    className="py-2 bg-white text-gray-700 border border-gray-200 rounded-lg font-bold text-xs flex items-center justify-center gap-2 hover:bg-gray-50 transition-all shadow-sm active:scale-95"
+                                    type="button"
+                                    onClick={handleReloadSheet}
+                                    disabled={dataLoading || !!actionLoading}
+                                    title={TEXT.reloadTitle}
+                                    className="list-row"
                                 >
-                                    {actionLoading === 'sheet' ? <Loader2 size={14} className="animate-spin" /> : <CloudUpload size={14} className="text-green-500" />}
-                                    {TEXT.saveButton}
+                                    <span>{dataLoading ? '불러오는 중…' : '시트 다시 불러오기'}</span>
+                                    {dataLoading && <Loader2 size={14} className="animate-spin text-ink-3" />}
                                 </button>
-                                <button
-                                    onClick={handleOpenHistory}
-                                    disabled={!!actionLoading}
-                                    className="py-2 bg-white text-gray-700 border border-gray-200 rounded-lg font-bold text-xs flex items-center justify-center gap-2 hover:bg-gray-50 transition-all shadow-sm active:scale-95"
-                                >
-                                    {actionLoading === 'load' ? <Loader2 size={14} className="animate-spin" /> : <CloudDownload size={14} className="text-orange-500" />}
-                                    불러오기
+                            </li>
+                            <li>
+                                <button type="button" onClick={handleSaveAsImage} disabled={!!actionLoading} className="list-row">
+                                    <span>이미지로 저장</span>
+                                    {actionLoading === 'image' && <Loader2 size={14} className="animate-spin text-ink-3" />}
                                 </button>
-                            </div>
-                        </div>
+                            </li>
+                            <li>
+                                <button type="button" onClick={handleSaveToSheet} disabled={!!actionLoading} className="list-row">
+                                    <span>{TEXT.saveButton}</span>
+                                    {actionLoading === 'sheet' && <Loader2 size={14} className="animate-spin text-ink-3" />}
+                                </button>
+                            </li>
+                            <li>
+                                <button type="button" onClick={handleOpenHistory} disabled={!!actionLoading} className="list-row">
+                                    <span>불러오기</span>
+                                    {actionLoading === 'load' ? <Loader2 size={14} className="animate-spin text-ink-3" /> : <ChevronRight size={16} strokeWidth={2} className="text-ink-3" aria-hidden="true" />}
+                                </button>
+                            </li>
+                        </ul>
                     </section>
 
-                    <section className="bg-gray-50/80 p-3 rounded-2xl border border-gray-100">
-                        <h3 className="text-xs font-bold text-gray-400 uppercase mb-3 flex items-center gap-2">
-                            <Layers size={14} className="text-orange-500" /> 구성 옵션
-                        </h3>
-                        <div className="space-y-3">
-                            {[
-                                { label: "덮개 효과", key: "isCoverEffect" },
-                                { label: "이전 자리 안앉기", key: "avoidPrevSeat" },
-                                { label: "이전 짝궁 안만나기", key: "avoidPrevPartner" },
-                                { label: "자동 남녀 배치", key: "autoGenderMix" },
-                                { label: "효과음 켜기", key: "isSoundEnabled" }
-                            ].map(opt => (
-                                <label key={opt.key} className="flex items-center justify-between cursor-pointer group hover:bg-white p-1 rounded-lg transition-colors">
-                                    <div className="flex items-center gap-2">
-                                        {opt.key === 'isSoundEnabled' && (options.isSoundEnabled !== false ? <Volume2 size={14} className="text-blue-500" /> : <VolumeX size={14} className="text-gray-400" />)}
-                                        <span className="text-sm font-bold text-gray-600">{opt.label}</span>
-                                    </div>
-                                    <input type="checkbox" checked={options[opt.key] !== false} onChange={(e) => setOptions({ [opt.key]: e.target.checked })} className="w-4 h-4 rounded text-blue-600 focus:ring-blue-500 cursor-pointer" />
+                    <section className="panel-section">
+                        <h2 className="panel-title">옵션</h2>
+                        <div>
+                            <div className="flex items-center justify-between gap-3 py-2">
+                                <span id="podium-label" className="text-[15px]">교탁 위치</span>
+                                <PodiumToggle value={podiumPosition} onChange={setPodiumPosition} />
+                            </div>
+                            <p className="pb-2 text-[12px] leading-relaxed text-ink-3">
+                                아래: 교탁에서 학생을 바라보는 선생님 시점
+                            </p>
+                            {OPTION_ROWS.map((opt) => (
+                                <label key={opt.key} className="switch-row">
+                                    <span>{opt.label}</span>
+                                    <input
+                                        type="checkbox"
+                                        role="switch"
+                                        className="switch"
+                                        checked={options[opt.key] !== false}
+                                        onChange={(e) => setOptions({ [opt.key]: e.target.checked })}
+                                    />
                                 </label>
                             ))}
                         </div>
                     </section>
 
-                    <section>
-                        <h3 className="text-xs font-bold text-gray-400 uppercase mb-3 flex items-center gap-2">
-                            <CircleHelp size={14} className="text-blue-500" /> 특이사항 (반영규칙)
-                        </h3>
-                        <div className="space-y-2 bg-blue-50/40 p-3 rounded-xl border border-blue-50 max-h-[200px] overflow-y-auto">
-                            {!hasNotes && (
-                                <p className="text-[11px] text-gray-400 font-bold leading-relaxed">
-                                    학생 명렬의 특이사항에 '맨앞', '시력', '뒷줄 제외', '○○와 짝' 같은 말을 적으면 여기에 정리돼요.
-                                </p>
-                            )}
-                            {noteGroups.map(({ key, label, icon, tone }) => {
-                                const Icon = icon;
-                                const items = noteSummary[key] || [];
-                                if (items.length === 0) return null;
-                                return (
-                                    <div key={key} className="mb-2">
-                                        <div className={cn('text-[10px] font-black mb-1 flex items-center gap-1', TONES[tone][0])}><Icon size={10} /> {label}</div>
-                                        <div className="flex flex-wrap gap-1">
-                                            {items.map((n) => (
-                                                <span key={n} className={cn('px-1.5 py-0.5 bg-white border rounded text-[10px] font-bold', TONES[tone][0], TONES[tone][1])}>{n}</span>
-                                            ))}
+                    <section className="panel-section">
+                        <h2 className="panel-title">특이사항 반영</h2>
+                        {!hasNotes ? (
+                            <p className="text-[12px] leading-relaxed text-ink-3">
+                                학생 명렬의 특이사항에 '맨앞', '시력', '뒷줄 제외', '○○와 짝' 같은 말을 적으면 여기에 정리돼요.
+                            </p>
+                        ) : (
+                            <dl className="space-y-2">
+                                {NOTE_GROUPS.map(({ key, label }) => {
+                                    const items = noteSummary[key] || [];
+                                    if (items.length === 0) return null;
+                                    return (
+                                        <div key={key} className="flex gap-3 text-[13px]">
+                                            <dt className="w-[72px] shrink-0 text-ink-3">{label}</dt>
+                                            <dd className="min-w-0 text-ink">{items.map((n) => String(n).replace('·', ' · ')).join(', ')}</dd>
                                         </div>
-                                    </div>
-                                );
-                            })}
-                        </div>
+                                    );
+                                })}
+                            </dl>
+                        )}
                     </section>
 
-                    {selectedSeatId && (
-                        <section className="mt-auto pt-4 border-t animate-in fade-in slide-in-from-bottom-5">
-                            <div className="bg-gray-900 text-white rounded-[1.5rem] p-4 shadow-2xl">
-                                <div className="text-[10px] font-black opacity-30 tracking-widest mb-1">{selectedSeatId}</div>
-                                <div className="text-lg font-black mb-3">
-                                    {selectedStudent ? <>{selectedStudent.name} <span className="text-xs opacity-50 font-medium">({selectedStudent.gender})</span></> : <span className="text-gray-500">빈 좌석</span>}
-                                </div>
-                                <div className="space-y-2">
-                                    <button
-                                        onClick={() => toggleFixedSeat(selectedSeatId)}
-                                        className={cn("w-full py-2.5 rounded-xl flex items-center justify-center gap-2 font-black text-sm transition-all", fixedSeats[selectedSeatId] ? "bg-red-500 hover:bg-red-600 border-red-400" : "bg-white/10 hover:bg-white/20 text-white border border-white/10")}
-                                    >
-                                        <Lock size={16} /> {fixedSeats[selectedSeatId] ? '고정 해제' : '자리 고정'}
-                                    </button>
-                                    <div className="flex gap-2">
-                                        <button onClick={() => toggleDesignation(selectedSeatId, '남')} className={cn("flex-1 text-[10px] py-2 rounded-lg font-bold border transition-all", seatDesignations[selectedSeatId] === '남' ? "bg-blue-600 border-blue-400" : "bg-white/5 border-transparent hover:bg-white/10")}>남학생용</button>
-                                        <button onClick={() => toggleDesignation(selectedSeatId, '여')} className={cn("flex-1 text-[10px] py-2 rounded-lg font-bold border transition-all", seatDesignations[selectedSeatId] === '여' ? "bg-pink-600 border-pink-400" : "bg-white/5 border-transparent hover:bg-white/10")}>여학생용</button>
-                                    </div>
-                                </div>
-                            </div>
-                        </section>
-                    )}
+                    <section className="panel-section">
+                        <DataSourceCard />
+                    </section>
                 </aside>
 
-                <main className="flex-1 overflow-auto bg-[#f1f5f9] relative">
-                    <div className="p-12 w-fit">
+                <main className="relative min-h-0 min-w-0 flex-1 overflow-hidden bg-sunken">
+                    {/* 교실 캔버스: 좌석 좌표는 그대로 두고 표시 배율만 맞춘다(아래 56px은 선택 도구 자리) */}
+                    <div ref={viewportRef} className="absolute inset-x-0 top-0 bottom-14 flex items-center justify-center">
                         <Motion.div
-                            ref={canvasRef}
                             animate={mainControls}
-                            className="relative w-[1600px] h-[1000px] bg-white rounded-[3rem] shadow-2xl border border-white p-12"
+                            style={{ width: stage.w * scale, height: stage.h * scale }}
+                            className="relative shrink-0"
                         >
-                            <div className="absolute top-0 left-1/2 -translate-x-1/2 w-48 h-12 bg-gray-800 text-white rounded-b-2xl flex items-center justify-center font-bold tracking-widest text-sm shadow-xl z-20">
-                                교 탁 (Teacher)
-                            </div>
+                            <div
+                                ref={stageRef}
+                                className="absolute left-0 top-0 bg-sunken"
+                                style={{ width: stage.w, height: stage.h, transform: `scale(${scale})`, transformOrigin: '0 0' }}
+                            >
+                                {seats.length > 0 && (
+                                    <div
+                                        className="seat-slot absolute"
+                                        style={{ left: '50%', top: stage.podiumTop, width: 400, height: DESK_H, marginLeft: -200 }}
+                                        data-podium-wrap=""
+                                    >
+                                        <Podium style={{ left: 0, top: 0, width: 400 }} />
+                                    </div>
+                                )}
 
-                            <div className="relative w-full h-full pt-12 grid-pattern">
-                                <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={handleDragEnd}>
-                                    <SortableContext items={seats.map(s => s.id)} strategy={rectSortingStrategy}>
-                                        {seats.map(seat => (
-                                            <div key={seat.id} className="absolute transition-all duration-700" style={{ left: seat.x, top: seat.y, width: 105, height: 85 }}>
+                                <DndContext
+                                    sensors={sensors}
+                                    collisionDetection={collisionDetection}
+                                    modifiers={dndModifiers}
+                                    onDragEnd={handleDragEnd}
+                                >
+                                    <SortableContext items={seats.map((s) => s.id)} strategy={noShiftStrategy}>
+                                        {seats.map((seat) => (
+                                            <div
+                                                key={seat.id}
+                                                className="seat-slot absolute"
+                                                data-seat-id={seat.id}
+                                                style={{ ...viewPos[seat.id], width: SEAT_W, height: SEAT_H }}
+                                            >
                                                 <SeatCard
                                                     {...seat}
                                                     seatNumber={seat.num}
@@ -659,6 +712,7 @@ export default function MainPage() {
                                                     isFixed={!!fixedSeats[seat.id]}
                                                     isSelected={selectedSeatId === seat.id}
                                                     designation={seatDesignations[seat.id]}
+                                                    noteLabel={assignments[seat.id] ? seatNoteByName.get(String(assignments[seat.id].name ?? '').trim()) : undefined}
                                                     onToggleFix={toggleFixedSeat}
                                                     onClick={setSelectedSeatId}
                                                     isCovered={options.isCoverEffect && !uncoveredSeats[seat.id]}
@@ -672,93 +726,145 @@ export default function MainPage() {
                         </Motion.div>
                     </div>
 
-                    {/* --- History Load Overlay --- */}
+                    {emptyCanvas && (
+                        <div className="absolute inset-0 flex flex-col items-center justify-center gap-1 text-center">
+                            <p className="text-[20px] font-semibold">표시할 좌석이 없어요</p>
+                            <p className="text-[14px] text-ink-2">
+                                {!configured
+                                    ? '설정에서 시트를 연결하면 학생 명단과 좌석이 여기에 나타나요.'
+                                    : loadError
+                                        ? '학생 명단을 불러온 뒤 좌석이 만들어져요.'
+                                        : '레이아웃에서 좌석을 만들거나, 학생 명단을 채운 뒤 다시 불러오세요.'}
+                            </p>
+                        </div>
+                    )}
+
+                    {/* 선택한 좌석 도구 */}
+                    <AnimatePresence>
+                        {selectedSeatId && selectedSeat && (
+                            <Motion.div
+                                initial={{ opacity: 0, y: reduceMotion ? 0 : 16, scale: reduceMotion ? 1 : 0.96 }}
+                                animate={{ opacity: 1, y: 0, scale: 1 }}
+                                exit={{ opacity: 0, y: reduceMotion ? 0 : 8, scale: reduceMotion ? 1 : 0.98 }}
+                                transition={reduceMotion ? { duration: 0 } : { type: 'spring', stiffness: 460, damping: 34 }}
+                                className="absolute bottom-4 left-1/2 z-30 flex -translate-x-1/2 flex-wrap items-center justify-center gap-x-3 gap-y-2 rounded-[28px] bg-[var(--material)] py-2 pl-5 pr-2 max-w-[calc(100%-24px)] shadow-float backdrop-blur-xl backdrop-saturate-150"
+                                role="group"
+                                aria-label="선택한 좌석"
+                            >
+                                <div className="flex items-baseline gap-2">
+                                    <span className="text-[12px] text-ink-3">{selectedSeat.num}번</span>
+                                    <span className="text-[14px] font-semibold">
+                                        {selectedStudent ? selectedStudent.name : '빈 자리'}
+                                    </span>
+                                </div>
+                                <span className="h-5 w-px bg-line" aria-hidden="true" />
+                                <button
+                                    type="button"
+                                    onClick={() => toggleFixedSeat(selectedSeatId)}
+                                    aria-pressed={!!fixedSeats[selectedSeatId]}
+                                    className={cn('btn', fixedSeats[selectedSeatId] && 'btn-tint')}
+                                >
+                                    <Lock size={14} strokeWidth={1.5} />
+                                    {fixedSeats[selectedSeatId] ? '고정 해제' : '자리 고정'}
+                                </button>
+                                <div className="flex gap-1" role="group" aria-label="학생석 지정">
+                                    <button
+                                        type="button"
+                                        onClick={() => toggleDesignation(selectedSeatId, '남')}
+                                        aria-pressed={seatDesignations[selectedSeatId] === '남'}
+                                        className={cn('btn', seatDesignations[selectedSeatId] === '남' && 'btn-tint')}
+                                    >
+                                        남학생석
+                                    </button>
+                                    <button
+                                        type="button"
+                                        onClick={() => toggleDesignation(selectedSeatId, '여')}
+                                        aria-pressed={seatDesignations[selectedSeatId] === '여'}
+                                        className={cn('btn', seatDesignations[selectedSeatId] === '여' && 'btn-tint')}
+                                    >
+                                        여학생석
+                                    </button>
+                                </div>
+                                <button type="button" onClick={() => setSelectedSeatId(null)} aria-label="좌석 선택 해제" className="icon-btn">
+                                    <X size={16} strokeWidth={1.5} />
+                                </button>
+                            </Motion.div>
+                        )}
+                    </AnimatePresence>
+
+                    {/* --- 지난 배치 불러오기 --- */}
                     <AnimatePresence>
                         {showHistory && (
                             <Motion.div
                                 initial={{ opacity: 0 }}
                                 animate={{ opacity: 1 }}
                                 exit={{ opacity: 0 }}
-                                className="absolute inset-0 z-[100] bg-slate-900/40 backdrop-blur-sm flex items-center justify-center p-8"
+                                transition={{ duration: 0.15 }}
+                                className="modal-backdrop"
+                                style={{ position: 'absolute', zIndex: 100 }}
                                 onClick={() => setShowHistory(false)}
                             >
                                 <Motion.div
-                                    initial={{ scale: 0.9, y: 20 }}
-                                    animate={{ scale: 1, y: 0 }}
-                                    className="bg-white w-full max-w-lg rounded-[2.5rem] shadow-2xl overflow-hidden flex flex-col max-h-[80vh]"
-                                    onClick={e => e.stopPropagation()}
+                                    role="dialog"
+                                    aria-modal="true"
+                                    aria-label="지난 배치 불러오기"
+                                    initial={{ opacity: 0, y: reduceMotion ? 0 : 8 }}
+                                    animate={{ opacity: 1, y: 0 }}
+                                    transition={{ duration: 0.18, ease: [0.2, 0.7, 0.2, 1] }}
+                                    className="modal"
+                                    style={{ maxHeight: '80%' }}
+                                    onClick={(e) => e.stopPropagation()}
                                 >
-                                    <div className="p-6 bg-gradient-to-r from-indigo-600 to-blue-600 text-white flex justify-between items-center">
+                                    <div className="modal-head">
                                         <div>
-                                            <h2 className="text-xl font-black">지난 배치 불러오기</h2>
-                                            <p className="text-xs opacity-70 font-medium tracking-tight">{TEXT.historyDesc}</p>
+                                            <h2 className="modal-title">지난 배치 불러오기</h2>
+                                            <p className="modal-sub">{TEXT.historyDesc}</p>
                                         </div>
-                                        <button onClick={() => setShowHistory(false)} className="p-2 hover:bg-white/20 rounded-full transition-colors">
-                                            <X size={20} />
+                                        <button type="button" onClick={() => setShowHistory(false)} aria-label="닫기" className="icon-btn">
+                                            <X size={18} strokeWidth={1.5} />
                                         </button>
                                     </div>
-                                    <div className="flex-1 overflow-y-auto p-4 space-y-2">
-                                        {historyList.length > 0 ? historyList.map(name => (
-                                            <button
-                                                key={name}
-                                                onClick={() => handleLoadHistoryItem(name)}
-                                                className="w-full flex items-center justify-between p-4 bg-gray-50 hover:bg-indigo-50 border border-gray-100 hover:border-indigo-200 rounded-2xl transition-all group"
-                                            >
-                                                <div className="flex items-center gap-3">
-                                                    <div className="w-10 h-10 bg-white rounded-xl shadow-sm flex items-center justify-center text-indigo-500">
-                                                        <CheckCircle2 size={24} />
-                                                    </div>
-                                                    <div className="text-left">
-                                                        <div className="font-bold text-gray-800 text-sm group-hover:text-indigo-700">{name}</div>
-                                                        <div className="text-[10px] text-gray-400 font-medium">눌러서 이 배치를 불러와요</div>
-                                                    </div>
-                                                </div>
-                                                <ChevronRight size={16} className="text-gray-300 group-hover:text-indigo-400 group-hover:translate-x-1 transition-all" />
-                                            </button>
-                                        )) : (
-                                            <div className="h-40 flex flex-col items-center justify-center text-gray-400 italic text-sm">
-                                                {TEXT.historyEmpty}
-                                            </div>
+                                    <div className="modal-body">
+                                        {historyList.length > 0 ? (
+                                            <ul className="divide-y divide-line border-y border-line">
+                                                {historyList.map((name) => (
+                                                    <li key={name}>
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => handleLoadHistoryItem(name)}
+                                                            className="flex w-full items-center justify-between px-1 py-3 text-left text-[14px] transition-colors hover:bg-sunken"
+                                                        >
+                                                            <span className="font-medium">{name}</span>
+                                                            <span className="text-[12px] text-ink-3">불러오기</span>
+                                                        </button>
+                                                    </li>
+                                                ))}
+                                            </ul>
+                                        ) : (
+                                            <p className="py-8 text-center text-[14px] text-ink-2">{TEXT.historyEmpty}</p>
                                         )}
                                     </div>
                                 </Motion.div>
                             </Motion.div>
                         )}
                     </AnimatePresence>
-                    {/* --- Countdown Overlay --- */}
-                    <AnimatePresence>
-                        {countdown && (
-                            <Motion.div
-                                initial={{ opacity: 0, scale: 0.5 }}
-                                animate={{ opacity: 1, scale: 1.2 }}
-                                exit={{ opacity: 0, scale: 2 }}
-                                className="absolute inset-0 z-[200] flex items-center justify-center pointer-events-none"
-                            >
-                                <Motion.div
-                                    key={countdown}
-                                    initial={{ y: 50, opacity: 0 }}
-                                    animate={{ y: 0, opacity: 1 }}
-                                    className="text-[200px] font-black text-indigo-600 filter drop-shadow-[0_10px_10px_rgba(0,0,0,0.2)]"
-                                    style={{ WebkitTextStroke: '4px white' }}
-                                >
-                                    {countdown}
-                                </Motion.div>
-                            </Motion.div>
-                        )}
-                    </AnimatePresence>
+
+                    {/* --- 스플랫 카운트다운 --- */}
+                    <SplatCountdown value={countdown} reduceMotion={reduceMotion} />
+
+                    {/* --- 캐릭터 축하 연출(화면 전체 오버레이, stageRef 바깥이라 이미지 저장에 안 찍힌다) --- */}
+                    <CelebrationLayer play={celebrate} reduceMotion={reduceMotion} />
                 </main>
             </div>
 
-            <footer className="h-10 bg-white border-t flex items-center px-6 text-[11px] text-gray-400 shrink-0 z-30 justify-between">
+            <footer className="z-30 flex h-9 shrink-0 items-center justify-between px-6 text-[13px] text-ink-2">
                 <div className="flex items-center gap-5">
-                    <span className="flex items-center gap-1 font-bold text-gray-500"><Users size={12} /> {stats.total}명</span>
-                    <div className="flex gap-2">
-                        <span className="text-blue-500 font-bold">남 {stats.male}</span>
-                        <span className="text-pink-500 font-bold">여 {stats.female}</span>
-                    </div>
-                    <span className="flex items-center gap-1 text-red-500 font-bold"><Lock size={12} /> 고정 {stats.fixed}</span>
+                    <span>학생 <RollingNumber value={stats.total} />명</span>
+                    <span className="flex items-center gap-1.5"><span className="dot dot-m" aria-hidden="true" />남 <RollingNumber value={stats.male} /></span>
+                    <span className="flex items-center gap-1.5"><span className="dot dot-f" aria-hidden="true" />여 <RollingNumber value={stats.female} /></span>
+                    <span>고정 <RollingNumber value={stats.fixed} /></span>
                 </div>
-                <div>ClassSeat Manager <span className="text-indigo-600 font-black">v3.1</span></div>
+                <span className="text-ink-3">ClassSeat v3.2</span>
             </footer>
         </div>
     );

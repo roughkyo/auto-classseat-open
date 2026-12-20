@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import { persist, createJSONStorage } from 'zustand/middleware';
+import { normalizePodiumPosition } from './lib/viewTransform';
 
 const STORE_KEY = 'class-seat-storage-v5';
 const LEGACY_KEY = 'class-seat-storage-v4';
@@ -41,6 +42,7 @@ const initialData = () => ({
     fixedSeats: {},
     seatDesignations: {},
     options: { ...DEFAULT_OPTIONS },
+    podiumPosition: 'top', // 화면 표시용: 'top' | 'bottom' (좌석 좌표는 바뀌지 않는다)
     uncoveredSeats: {},
     selectedSeatId: null,
 });
@@ -114,6 +116,8 @@ export const useStore = create(
                 options: { ...state.options, ...newOptions },
             })),
 
+            setPodiumPosition: (pos) => set({ podiumPosition: normalizePodiumPosition(pos) }),
+
             revealSeat: (seatId) => set((state) => ({
                 uncoveredSeats: { ...state.uncoveredSeats, [seatId]: true },
             })),
@@ -172,11 +176,12 @@ export const useStore = create(
             },
             migrate: (persisted) => {
                 const p = persisted || {};
-                return { ...p, options: { ...DEFAULT_OPTIONS, ...(p.options || {}) } };
+                return { ...p, options: { ...DEFAULT_OPTIONS, ...(p.options || {}) }, podiumPosition: normalizePodiumPosition(p.podiumPosition) };
             },
             merge: (persisted, current) => ({
                 ...current,
                 ...(persisted || {}),
+                podiumPosition: normalizePodiumPosition(persisted && persisted.podiumPosition),
                 options: { ...current.options, ...((persisted && persisted.options) || {}) },
             }),
         }

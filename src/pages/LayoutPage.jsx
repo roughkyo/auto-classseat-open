@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
+import Podium from '../components/seat/Podium';
 import {
     DndContext,
     useSensor,
@@ -8,13 +9,18 @@ import {
 } from '@dnd-kit/core';
 import { createSnapModifier } from '@dnd-kit/modifiers';
 import { Link, useNavigate } from 'react-router-dom';
-import { Check, ArrowLeft, RotateCcw, BoxSelect, MousePointer2, LayoutTemplate, ChevronDown } from 'lucide-react';
+import { ArrowLeft, ChevronRight } from 'lucide-react';
 import { useStore } from '../store';
 import { cn } from '../lib/utils';
 import { toast } from '../lib/toastStore';
+import { RollingNumber } from '../components/ui/RollingNumber';
+import { ThemeIconToggle } from '../components/ui/ThemeToggle';
+
+const DESK_W = 105;
+const DESK_H = 85;
 
 function DraggableDesk({ id, num, x, y, isSelected, onClick }) {
-    const { attributes, listeners, setNodeRef, transform } = useDraggable({
+    const { attributes, listeners, setNodeRef, transform, isDragging } = useDraggable({
         id: id,
         data: { x, y }
     });
@@ -40,47 +46,40 @@ function DraggableDesk({ id, num, x, y, isSelected, onClick }) {
                 position: 'absolute',
                 left: x,
                 top: y,
+                width: DESK_W,
+                height: DESK_H,
                 ...style
             }}
             onMouseDown={handleMouseDown}
             {...listeners}
             {...attributes}
-            className={cn(
-                "w-[100px] h-[80px] rounded-xl flex flex-col items-center justify-center cursor-move transition-all select-none",
-                isSelected
-                    ? "bg-indigo-600 border-4 border-indigo-300 text-white shadow-xl scale-105"
-                    : "bg-white border-2 border-gray-200 text-gray-800 shadow-sm hover:border-gray-300"
-            )}
+            aria-label={`${num}번 책상`}
+            className="select-none"
         >
-            <span className="text-[10px] font-bold opacity-50 mb-0.5">{id}</span>
-            <span className="text-2xl font-black">{num}</span>
+            <div className={cn('desk-mini', isSelected && 'is-sel', isDragging && 'is-lifted')}>
+                <span className="desk-floor" aria-hidden="true" />
+                <span className="desk-leg desk-leg-l" aria-hidden="true" />
+                <span className="desk-leg desk-leg-r" aria-hidden="true" />
+                <span className="desk-edge" aria-hidden="true" />
+                <div className="desk-top">
+                    <span className="text-[26px] font-extrabold leading-none tracking-tight" style={{ color: 'var(--desk-ink)' }}>{num}</span>
+                </div>
+            </div>
         </div>
     );
 }
 
 export default function LayoutPage() {
-    const { seats, setSeats, resetLayout, studentCount } = useStore();
+    const { seats, setSeats, resetLayout, studentCount, podiumPosition } = useStore();
     const [selectedIds, setSelectedIds] = useState(new Set());
     const [selectionBox, setSelectionBox] = useState(null);
-    const [showTemplates, setShowTemplates] = useState(false);
     const navigate = useNavigate();
     const canvasRef = useRef(null);
-    const templateRef = useRef(null);
+    const stageRef = useRef(null);
 
     useEffect(() => {
         if (seats.length === 0) resetLayout(studentCount || 30);
     }, [seats, resetLayout, studentCount]);
-
-    // Close template menu when clicking outside
-    useEffect(() => {
-        const handleClickOutside = (event) => {
-            if (templateRef.current && !templateRef.current.contains(event.target)) {
-                setShowTemplates(false);
-            }
-        };
-        document.addEventListener('mousedown', handleClickOutside);
-        return () => document.removeEventListener('mousedown', handleClickOutside);
-    }, []);
 
     const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 5 } }));
 
@@ -163,37 +162,38 @@ export default function LayoutPage() {
 
         setSeats(newSeats);
         setSelectedIds(new Set());
-        setShowTemplates(false);
     };
 
     const templates = [
-        { id: '3-col-pair', name: '3분단용 (짝궁 포함)', desc: `현재 ${studentCount}명 기준 자동 배치` },
-        { id: '4-col-pair', name: '4분단용 (짝궁 포함)', desc: `현재 ${studentCount}명 기준 자동 배치` },
-        { id: '5-col-single', name: '5분단용 (개별)', desc: `일렬로 ${studentCount}석 배치` },
-        { id: 'team-4-col', name: '모둠용 (4분단)', desc: '4인 1팀 클러스터 배치' },
-        { id: 'team-3-col', name: '모둠용 (3분단)', desc: '4인 1팀 클러스터 배치' },
+        { id: '3-col-pair', name: '3분단 (짝 포함)', desc: `현재 ${studentCount}명 기준 자동 배치` },
+        { id: '4-col-pair', name: '4분단 (짝 포함)', desc: `현재 ${studentCount}명 기준 자동 배치` },
+        { id: '5-col-single', name: '5분단 (개별)', desc: `일렬로 ${studentCount}석 배치` },
+        { id: 'team-4-col', name: '모둠 (4분단)', desc: '4인 1팀 클러스터 배치' },
+        { id: 'team-3-col', name: '모둠 (3분단)', desc: '4인 1팀 클러스터 배치' },
     ];
 
     // --- Selection & Drag Logic ---
+    // 좌표는 좌석이 놓인 안쪽 영역(stageRef) 기준으로 잡는다. 스크롤해도 영역과 함께 움직이므로 스크롤 값을 더하지 않는다.
+    const toStage = (e) => {
+        const rect = stageRef.current.getBoundingClientRect();
+        return { x: e.clientX - rect.left, y: e.clientY - rect.top };
+    };
+
     const handleCanvasMouseDown = (e) => {
-        if (e.target !== canvasRef.current && !canvasRef.current.contains(e.target)) return;
-        const rect = canvasRef.current.getBoundingClientRect();
-        const startX = e.clientX - rect.left + canvasRef.current.scrollLeft;
-        const startY = e.clientY - rect.top + canvasRef.current.scrollTop;
-        setSelectionBox({ startX, startY, endX: startX, endY: startY });
+        if (!canvasRef.current || !canvasRef.current.contains(e.target)) return;
+        const { x, y } = toStage(e);
+        setSelectionBox({ startX: x, startY: y, endX: x, endY: y });
         if (!e.shiftKey) setSelectedIds(new Set());
     };
 
     const handleCanvasMouseMove = (e) => {
         if (!selectionBox) return;
-        const rect = canvasRef.current.getBoundingClientRect();
-        const endX = e.clientX - rect.left + canvasRef.current.scrollLeft;
-        const endY = e.clientY - rect.top + canvasRef.current.scrollTop;
+        const { x: endX, y: endY } = toStage(e);
         setSelectionBox(prev => ({ ...prev, endX, endY }));
         const box = { l: Math.min(selectionBox.startX, endX), r: Math.max(selectionBox.startX, endX), t: Math.min(selectionBox.startY, endY), b: Math.max(selectionBox.startY, endY) };
         const newSelected = new Set(e.shiftKey ? selectedIds : []);
         seats.forEach(seat => {
-            const seatBox = { l: seat.x, r: seat.x + 100, t: seat.y, b: seat.y + 80 };
+            const seatBox = { l: seat.x, r: seat.x + DESK_W, t: seat.y, b: seat.y + DESK_H };
             if (!(seatBox.l > box.r || seatBox.r < box.l || seatBox.t > box.b || seatBox.b < box.t)) newSelected.add(seat.id);
         });
         setSelectedIds(newSelected);
@@ -220,102 +220,120 @@ export default function LayoutPage() {
 
     const GRID_SIZE = 20;
 
+    // 교탁은 좌석 묶음의 가운데에 두고, 캔버스 크기는 좌석이 차지하는 범위에 맞춘다(저장 좌표는 그대로).
+    const extent = seats.length > 0 ? {
+        minX: Math.min(...seats.map((s) => s.x)),
+        maxX: Math.max(...seats.map((s) => s.x + DESK_W)),
+        maxY: Math.max(...seats.map((s) => s.y + DESK_H)),
+    } : { minX: 0, maxX: 640, maxY: 400 };
+    const deskCenter = (extent.minX + extent.maxX) / 2;
+
     return (
-        <div className="h-screen flex flex-col bg-[#f8fafc] overflow-hidden select-none">
-            {/* Header */}
-            <header className="h-16 bg-white border-b flex items-center justify-between px-6 shadow-sm z-30">
-                <div className="flex items-center gap-4">
-                    <Link to="/" className="p-2 hover:bg-gray-100 rounded-xl transition-all">
-                        <ArrowLeft className="text-gray-600" />
-                    </Link>
-                    <div>
-                        <h1 className="text-lg font-black text-gray-800 flex items-center gap-2">
-                            <BoxSelect size={20} className="text-indigo-600" /> 책상 배치 마스터
-                        </h1>
-                        <p className="text-[10px] text-gray-400 font-bold">학생 수: {studentCount}명 기준</p>
-                    </div>
-                </div>
-
+        <div className="flex h-screen flex-col overflow-hidden bg-paper font-sans select-none">
+            <header className="z-30 flex h-16 shrink-0 items-center justify-between px-6">
                 <div className="flex items-center gap-3">
-                    <div className="relative" ref={templateRef}>
-                        <button
-                            onClick={() => setShowTemplates(!showTemplates)}
-                            className="px-4 py-2.5 bg-white border-2 border-indigo-100 hover:border-indigo-300 rounded-xl flex items-center gap-2 text-sm font-bold text-indigo-700 transition-all shadow-sm"
-                        >
-                            <LayoutTemplate size={18} />
-                            배정 템플릿 선택
-                            <ChevronDown size={14} className={cn("transition-transform", showTemplates && "rotate-180")} />
-                        </button>
-                        {showTemplates && (
-                            <div className="absolute top-full mt-2 left-0 w-64 bg-white rounded-2xl shadow-2xl border border-gray-100 py-2 z-[100]">
-                                {templates.map(tmp => (
-                                    <button
-                                        key={tmp.id}
-                                        onClick={() => applyTemplate(tmp.id)}
-                                        className="w-full px-4 py-3 text-left hover:bg-indigo-50 transition-colors group"
-                                    >
-                                        <div className="text-sm font-black text-gray-800 group-hover:text-indigo-700">{tmp.name}</div>
-                                        <div className="text-[10px] text-gray-400 font-medium">{tmp.desc}</div>
-                                    </button>
-                                ))}
-                            </div>
-                        )}
-                    </div>
-
-                    <div className="flex bg-gray-100 p-1 rounded-xl mx-2">
-                        <div className="px-3 py-1.5 bg-white shadow-sm rounded-lg text-xs font-black text-indigo-600 flex items-center gap-2 cursor-default">
-                            <MousePointer2 size={14} /> {selectedIds.size}개 선택됨
-                        </div>
-                    </div>
+                    <Link to="/" aria-label="메인 화면으로" className="icon-btn -ml-2">
+                        <ArrowLeft size={18} strokeWidth={1.5} />
+                    </Link>
+                    <h1 className="text-[26px] font-extrabold tracking-tight">레이아웃</h1>
+                    <span className="text-[14px] font-normal text-ink-3">학생 <RollingNumber value={studentCount} />명 기준</span>
+                </div>
+                <div className="flex items-center gap-3">
+                    <ThemeIconToggle />
                     <button
-                        className="px-6 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl font-black shadow-lg shadow-indigo-100 transition-all active:scale-95 flex items-center gap-2"
+                        type="button"
+                        className="btn btn-primary btn-md"
                         onClick={() => { navigate('/'); toast.success('레이아웃은 자동 저장됩니다'); }}
                     >
-                        <Check size={18} /> 완료
+                        완료
                     </button>
                 </div>
             </header>
 
-            {/* Canvas */}
-            <div
-                ref={canvasRef}
-                onMouseDown={handleCanvasMouseDown}
-                onMouseMove={handleCanvasMouseMove}
-                onMouseUp={handleCanvasMouseUp}
-                onMouseLeave={handleCanvasMouseUp}
-                className="flex-1 relative overflow-auto cursor-crosshair active:cursor-grabbing p-20"
-                style={{
-                    backgroundImage: `radial-gradient(#cbd5e1 1.5px, transparent 1.5px)`,
-                    backgroundSize: `${GRID_SIZE}px ${GRID_SIZE}px`,
-                    backgroundColor: '#f1f5f9'
-                }}
-            >
-                <div className="min-w-[1600px] min-h-[1000px] relative">
-                    <div className="absolute top-0 left-1/2 -translate-x-1/2 w-[240px] h-[60px] bg-slate-800 text-white rounded-b-3xl flex items-center justify-center shadow-2xl z-0 border-b-4 border-slate-700">
-                        <span className="font-black tracking-[0.5em] text-xs opacity-50">TEACHER</span>
+            {podiumPosition === 'bottom' && (
+                <div role="status" className="band band-info shrink-0">
+                    <span>편집 화면은 교탁이 위에 있는 기준이에요. 메인 화면에서는 교탁 아래 시점으로 보여요.</span>
+                </div>
+            )}
+
+            <div className="flex min-h-0 flex-1 flex-col overflow-hidden md:flex-row">
+                <aside className="z-20 flex max-h-[40vh] w-full shrink-0 flex-col overflow-y-auto px-4 py-4 md:max-h-none md:w-[304px]">
+                    <section className="panel-section">
+                        <h2 className="panel-title">배치 템플릿</h2>
+                        <ul className="-mx-4 divide-y-[.5px] divide-line">
+                            {templates.map(tmp => (
+                                <li key={tmp.id}>
+                                    <button
+                                        type="button"
+                                        onClick={() => applyTemplate(tmp.id)}
+                                        className="flex w-full items-center justify-between gap-2 px-4 py-2.5 text-left transition-colors hover:bg-[var(--fill)] active:bg-[var(--fill-hover)]"
+                                    >
+                                        <span>
+                                            <span className="block text-[15px] font-medium">{tmp.name}</span>
+                                            <span className="block text-[13px] text-ink-3">{tmp.desc}</span>
+                                        </span>
+                                        <ChevronRight size={16} strokeWidth={2} className="shrink-0 text-ink-3" aria-hidden="true" />
+                                    </button>
+                                </li>
+                            ))}
+                        </ul>
+                    </section>
+
+                    <section className="panel-section">
+                        <h2 className="panel-title">선택</h2>
+                        <p className="text-[14px]" aria-live="polite">
+                            {selectedIds.size > 0 ? `책상 ${selectedIds.size}개 선택됨` : '선택한 책상이 없어요'}
+                        </p>
+                        <p className="mt-2 text-[12px] leading-relaxed text-ink-3">
+                            빈 곳을 끌어 여러 개를 고르고, Shift나 Ctrl을 누르고 눌러 하나씩 더하거나 빼요. 끌면 20px 간격에 맞춰 움직여요.
+                        </p>
+                    </section>
+
+                    <section className="panel-section">
+                        <h2 className="panel-title">초기화</h2>
+                        <button type="button" className="btn btn-block" onClick={() => resetLayout(studentCount)}>
+                            기본 배치로 되돌리기
+                        </button>
+                    </section>
+                </aside>
+
+                <div
+                    ref={canvasRef}
+                    onMouseDown={handleCanvasMouseDown}
+                    onMouseMove={handleCanvasMouseMove}
+                    onMouseUp={handleCanvasMouseUp}
+                    onMouseLeave={handleCanvasMouseUp}
+                    className="canvas-vignette relative min-w-0 flex-1 cursor-crosshair overflow-auto bg-sunken p-12"
+                >
+                    <div
+                        ref={stageRef}
+                        className="relative"
+                        style={{ minWidth: extent.maxX + 160, minHeight: extent.maxY + 160 }}
+                    >
+                        <Podium className="podium-sm" style={{ top: 0, left: deskCenter - 100, width: 200 }} />
+                        <DndContext sensors={sensors} onDragEnd={handleDragEnd} modifiers={[createSnapModifier(GRID_SIZE)]}>
+                            {seats.map((seat) => (
+                                <DraggableDesk key={seat.id} {...seat} isSelected={selectedIds.has(seat.id)} onClick={handleDeskClick} />
+                            ))}
+                        </DndContext>
+                        {selectionBox && (
+                            <div
+                                className="pointer-events-none absolute z-[100] rounded-[8px] border border-accent"
+                                style={{
+                                    left: Math.min(selectionBox.startX, selectionBox.endX),
+                                    top: Math.min(selectionBox.startY, selectionBox.endY),
+                                    width: Math.abs(selectionBox.endX - selectionBox.startX),
+                                    height: Math.abs(selectionBox.endY - selectionBox.startY),
+                                    background: 'var(--accent-soft)'
+                                }}
+                            />
+                        )}
                     </div>
-                    <DndContext sensors={sensors} onDragEnd={handleDragEnd} modifiers={[createSnapModifier(GRID_SIZE)]}>
-                        {seats.map((seat) => (
-                            <DraggableDesk key={seat.id} {...seat} isSelected={selectedIds.has(seat.id)} onClick={handleDeskClick} />
-                        ))}
-                    </DndContext>
-                    {selectionBox && (
-                        <div
-                            className="absolute border-2 border-indigo-500 bg-indigo-500/10 z-[100] pointer-events-none rounded"
-                            style={{
-                                left: Math.min(selectionBox.startX, selectionBox.endX),
-                                top: Math.min(selectionBox.startY, selectionBox.endY),
-                                width: Math.abs(selectionBox.endX - selectionBox.startX),
-                                height: Math.abs(selectionBox.endY - selectionBox.startY)
-                            }}
-                        />
-                    )}
                 </div>
             </div>
 
-            <footer className="h-10 bg-white border-t flex items-center justify-center gap-8 text-[11px] font-bold text-gray-400">
-                <div className="flex items-center gap-2 font-black text-indigo-500">학생 수: {studentCount}명 | 인원수에 맞춰 템플릿이 자동 조정됩니다.</div>
-                <button type="button" className="flex items-center gap-2 opacity-60 underline hover:opacity-100" onClick={() => resetLayout(studentCount)}>초기화</button>
+            <footer className="z-30 flex h-9 shrink-0 items-center px-6 text-[13px] text-ink-2">
+                <span>좌석 <RollingNumber value={seats.length} />석 · 선택 <RollingNumber value={selectedIds.size} />개</span>
             </footer>
         </div>
     );

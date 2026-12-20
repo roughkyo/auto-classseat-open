@@ -7,44 +7,35 @@ export default {
   theme: {
     extend: {
       colors: {
-        border: "hsl(var(--border))",
-        input: "hsl(var(--input))",
-        ring: "hsl(var(--ring))",
-        background: "hsl(var(--background))",
-        foreground: "hsl(var(--foreground))",
-        primary: {
-          DEFAULT: "hsl(var(--primary))",
-          foreground: "hsl(var(--primary-foreground))",
-        },
-        secondary: {
-          DEFAULT: "hsl(var(--secondary))",
-          foreground: "hsl(var(--secondary-foreground))",
-        },
-        destructive: {
-          DEFAULT: "hsl(var(--destructive))",
-          foreground: "hsl(var(--destructive-foreground))",
-        },
-        muted: {
-          DEFAULT: "hsl(var(--muted))",
-          foreground: "hsl(var(--muted-foreground))",
-        },
-        accent: {
-          DEFAULT: "hsl(var(--accent))",
-          foreground: "hsl(var(--accent-foreground))",
-        },
-        popover: {
-          DEFAULT: "hsl(var(--popover))",
-          foreground: "hsl(var(--popover-foreground))",
-        },
-        card: {
-          DEFAULT: "hsl(var(--card))",
-          foreground: "hsl(var(--card-foreground))",
-        },
+        paper: "var(--paper)",
+        surface: "var(--surface)",
+        sunken: "var(--sunken)",
+        ink: { DEFAULT: "var(--ink)", 2: "var(--ink-2)", 3: "var(--ink-3)" },
+        line: { DEFAULT: "var(--line)", strong: "var(--line-strong)" },
+        accent: { DEFAULT: "var(--accent)", soft: "var(--accent-soft)" },
+        ok: { DEFAULT: "var(--ok)", soft: "var(--ok-soft)" },
+        warn: { DEFAULT: "var(--warn)", soft: "var(--warn-soft)" },
+        danger: { DEFAULT: "var(--danger)", soft: "var(--danger-soft)" },
+        male: "var(--male)",
+        female: "var(--female)",
       },
       borderRadius: {
-        lg: "var(--radius)",
-        md: "calc(var(--radius) - 2px)",
-        sm: "calc(var(--radius) - 4px)",
+        sm: "var(--r-sm)",
+        md: "var(--r-md)",
+        lg: "var(--r-lg)",
+        sheet: "var(--r-sheet)",
+      },
+      boxShadow: {
+        card: "var(--shadow-1)",
+        float: "var(--shadow-2)",
+        neu: "var(--neu-up)",
+        "neu-in": "var(--neu-in)",
+      },
+      fontFamily: {
+        sans: ["Paperlogy", "'Pretendard Variable'", "Pretendard", "-apple-system", "BlinkMacSystemFont", "system-ui", "'Apple SD Gothic Neo'", "'Malgun Gothic'", "sans-serif"],
+      },
+      transitionTimingFunction: {
+        quiet: "cubic-bezier(.2,.7,.2,1)",
       },
     },
   },

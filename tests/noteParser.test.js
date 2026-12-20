@@ -29,7 +29,7 @@ describe('normalizeStudent', () => {
 
 describe('parsePair', () => {
     it('여러 구분자를 받는다', () => {
-        ['가나,다라', '가나/다라', '가나·다라', '가나 다라'].forEach((t) => {
+        ['가나,다라', '가나/다라', '가나·다라', '가나 다라', '가나;다라', '가나\n다라'].forEach((t) => {
             expect(parsePair(t)).toEqual(['가나', '다라']);
         });
     });
@@ -106,9 +106,11 @@ describe('buildRules', () => {
 
     it('hiddenRules가 없어도 빈 배열', () => {
         const r = buildRules([], undefined);
+        // 정리된 규칙 목록(items)·충돌·경고 필드가 추가됐다(우선순위 명세 §5)
         expect(r).toEqual({
             avoidPairs: [], forcePairs: [], noBackRow: [],
             forceFrontRow: [], forceFirstRow: [], preferBackRow: [],
+            items: [], conflicts: [], warnings: [],
         });
     });
 });
@@ -123,7 +125,17 @@ describe('summarizeNoteRules', () => {
             { name: '자차', details: '카타와 짝' },
         ]);
         expect(s).toEqual({
-            first: ['가나'], front: ['다라'], preferBack: ['마바'], noBack: ['사아'], pairs: ['자차♥카타'],
+            first: ['가나'], front: ['다라'], preferBack: ['마바'], noBack: ['사아'], pairs: ['자차·카타'],
         });
+    });
+
+    it('앞줄 요청과 키큼이 함께 있으면 요약에도 앞줄만 남긴다(배치 규칙과 같게)', () => {
+        const s = summarizeNoteRules([
+            { name: '가나', details: '맨앞, 키큼' },
+            { name: '다라', details: '시력, 뒷자리 희망' },
+        ]);
+        expect(s.first).toEqual(['가나']);
+        expect(s.front).toEqual(['다라']);
+        expect(s.preferBack).toEqual([]);
     });
 });

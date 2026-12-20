@@ -19,14 +19,16 @@ class ErrorBoundary extends React.Component {
   render() {
     if (this.state.hasError) {
       return (
-        <div className="p-10 bg-red-50 text-red-800 min-h-screen">
-          <h1 className="text-2xl font-bold mb-4">화면을 불러오는 중 오류가 발생했습니다.</h1>
-          <pre className="bg-white p-4 rounded border text-sm overflow-auto">
+        <div role="alert" className="min-h-screen bg-paper p-10 text-ink">
+          <h1 className="text-[28px] font-extrabold tracking-tight">화면을 불러오는 중 오류가 발생했어요.</h1>
+          <p className="mt-1 text-[14px] text-ink-2">새로고침해도 같으면 아래 내용을 알려 주세요.</p>
+          <pre className="mt-4 max-w-3xl overflow-auto rounded-[16px] bg-surface p-4 shadow-card text-[13px] text-danger">
             {this.state.error?.toString()}
           </pre>
           <button
+            type="button"
             onClick={() => window.location.reload()}
-            className="mt-4 px-4 py-2 bg-red-600 text-white rounded hover:bg-red-700"
+            className="btn btn-primary btn-md mt-4"
           >
             새로고침
           </button>

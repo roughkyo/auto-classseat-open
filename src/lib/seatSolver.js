@@ -1,21 +1,51 @@
 // 자리 배치 알고리즘(순수 함수). React·브라우저 API에 의존하지 않는다.
-// 탐욕 배치를 여러 번 시도해 가장 벌점이 낮은 해를 고르고, 마지막에 두 좌석 교환으로 다듬는다.
+// 우선순위 명세(docs/07_배치규칙_우선순위_명세.md)에 따라 점수를 '단계별 벡터'로 두고 사전식으로 비교한다.
+// 탐욕 배치를 여러 번 시도해 가장 좋은 해를 고르고, 두 좌석 교환으로 다듬는다.
 
-export const PENALTY = {
-    FORCE_FIRST: 100,
-    FORCE_FRONT: 60,
-    NO_BACK: 60,
-    PREFER_BACK: 20,
-    AVOID_PAIR: 250,
-    FORCE_PAIR: 200,
-    SAME_GENDER_PAIR: 300,
-    SAME_GENDER_NEAR: 15,
-    PREV_SEAT: 40,
-    PREV_PARTNER: 40,
-    DESIGNATION: 500,
+import { ruleTier } from './noteParser.js';
+
+/** 단계 이름: T0 교사 지정 · T1 짝 금지 · T2 hidden 자리/짝 요청 · T3 특이사항 · T4 화면 옵션 · T5 미세 조정 */
+export const TIER_LABEL = ['교사 지정', '짝 금지', '자리 요청', '특이사항', '옵션', '미세 조정'];
+
+/** 단계 안에서의 위반 가중치 */
+export const WEIGHT = {
+    DESIGNATION: 1,
+    AVOID_PAIR: 1,
+    FORCE_FIRST: 3,
+    FORCE_FRONT: 2,
+    NO_BACK: 2,
+    PREFER_BACK: 1,
+    FORCE_PAIR_ADJACENT_ONLY: 1,
+    FORCE_PAIR_APART: 2,
+    SAME_GENDER_PAIR: 2,
+    PREV_SEAT: 1,
+    PREV_PARTNER: 1,
+    SAME_GENDER_NEAR: 1,
 };
 
-const LOCAL_SEARCH_ITERATIONS = 2000;
+const TIER_SCALE = [1e10, 1e8, 1e6, 1e4, 1e2, 1];
+const ZERO = () => [0, 0, 0, 0, 0, 0];
+
+/** 사전식 비교: a가 더 좋으면(위반이 적으면) 음수, 같으면 0, 나쁘면 양수 */
+export function compareScore(a, b) {
+    const n = Math.max(a?.length || 0, b?.length || 0);
+    for (let i = 0; i < n; i++) {
+        const d = (a?.[i] || 0) - (b?.[i] || 0);
+        if (d !== 0) return d < 0 ? -1 : 1;
+    }
+    return 0;
+}
+
+/** 호환용 가중합 점수(비교에는 쓰지 않는다) */
+export function weightedScore(vec) {
+    return (vec || []).reduce((s, v, i) => s + v * (TIER_SCALE[i] ?? 1), 0);
+}
+
+const isZero = (v) => v.every((x) => x === 0);
+
+const LOCAL_SEARCH_MIN_ITERATIONS = 2000;
+const LOCAL_SEARCH_PER_STUDENT = 80;
+const PLATEAU_RATE = 0.15;
 
 /** 좌석 좌표로 행 번호·인접·짝 관계를 미리 계산한다. */
 export function buildGeometry(seats) {
@@ -60,14 +90,33 @@ export function buildGeometry(seats) {
     return { seatMap, rowOf, lastRow: Math.max(0, rowYs.length - 1), adjacent, partner };
 }
 
-function toSet(list) {
-    return new Set((list || []).map((v) => String(v ?? '').trim()).filter(Boolean));
-}
+// ── 규칙 정리 ─────────────────────────────────────────────
 
-function cleanPairs(list) {
-    return (list || [])
-        .map((p) => (Array.isArray(p) ? p.map((n) => String(n ?? '').trim()) : []))
-        .filter((p) => p.length >= 2 && p[0] && p[1]);
+const cleanName = (v) => String(v ?? '').trim();
+
+/** rules.items가 있으면 그대로, 없으면 예전 모양(avoidPairs 등 배열)에서 만든다. */
+function normalizeItems(r) {
+    const out = [];
+    const push = (type, source, names, tier) => {
+        const ns = names.map(cleanName).filter(Boolean);
+        const isPair = type === 'AVOID_PAIR' || type === 'FORCE_PAIR';
+        if (isPair ? (ns.length !== 2 || ns[0] === ns[1]) : ns.length !== 1) return;
+        out.push({ type, source, names: ns, tier: tier ?? ruleTier(type, source) });
+    };
+    if (Array.isArray(r.items)) {
+        r.items.forEach((it) => {
+            if (it && it.type && Array.isArray(it.names)) push(it.type, it.source === 'note' ? 'note' : 'hidden', it.names, it.tier);
+        });
+        return out;
+    }
+    const pairs = (list) => (list || []).map((p) => (Array.isArray(p) ? p : []));
+    pairs(r.avoidPairs).forEach((p) => push('AVOID_PAIR', 'hidden', p.slice(0, 2)));
+    pairs(r.forcePairs).forEach((p) => push('FORCE_PAIR', 'hidden', p.slice(0, 2)));
+    [['noBackRow', 'NO_BACK'], ['forceFrontRow', 'FORCE_FRONT'], ['forceFirstRow', 'FORCE_FIRST']].forEach(([key, type]) => {
+        [...new Set((r[key] || []).map(cleanName).filter(Boolean))].forEach((n) => push(type, 'hidden', [n]));
+    });
+    [...new Set((r.preferBackRow || []).map(cleanName).filter(Boolean))].forEach((n) => push('PREFER_BACK', 'note', [n]));
+    return out;
 }
 
 /** 채점에 필요한 값을 한 번만 계산해 둔다. */
@@ -75,6 +124,7 @@ function makeContext({ seats, rules, designations, lastAssignments, options }) {
     const geo = buildGeometry(seats);
     const r = rules || {};
     const last = lastAssignments || {};
+    const items = normalizeItems(r);
 
     const prevSeatOf = {};
     Object.entries(last).forEach(([sid, st]) => {
@@ -91,95 +141,245 @@ function makeContext({ seats, rules, designations, lastAssignments, options }) {
         });
     });
 
+    const byName = new Map();
+    const pairItems = [];
+    const first = new Set();
+    const front = new Set();
+    const noBack = new Set();
+    const avoidOf = {};
+    const forceOf = {};
+    const link = (map, a, b) => {
+        (map[a] = map[a] || new Set()).add(b);
+        (map[b] = map[b] || new Set()).add(a);
+    };
+    const tierOfName = {}; // 이름 → 가장 높은 단계(숫자가 작을수록 높다)
+    items.forEach((it) => {
+        it.names.forEach((n) => { tierOfName[n] = Math.min(tierOfName[n] ?? 9, it.tier); });
+        if (it.type === 'AVOID_PAIR') { pairItems.push(it); link(avoidOf, it.names[0], it.names[1]); return; }
+        if (it.type === 'FORCE_PAIR') { pairItems.push(it); link(forceOf, it.names[0], it.names[1]); return; }
+        if (!byName.has(it.names[0])) byName.set(it.names[0], []);
+        byName.get(it.names[0]).push(it);
+        if (it.type === 'FORCE_FIRST') first.add(it.names[0]);
+        if (it.type === 'FORCE_FRONT') front.add(it.names[0]);
+        if (it.type === 'NO_BACK') noBack.add(it.names[0]);
+    });
+
     return {
         ready: true,
         geo,
-        first: toSet(r.forceFirstRow),
-        front: toSet(r.forceFrontRow),
-        noBack: toSet(r.noBackRow),
-        preferBack: toSet(r.preferBackRow),
-        avoidPairs: cleanPairs(r.avoidPairs),
-        forcePairs: cleanPairs(r.forcePairs),
+        items,
+        byName,
+        pairItems,
+        first,
+        front,
+        noBack,
+        avoidOf,
+        forceOf,
+        tierOfName,
         designations: designations || {},
         options: options || {},
         prevSeatOf,
         prevPartnerKeys,
+        conflicts: Array.isArray(r.conflicts) ? r.conflicts : [],
+        warnings: Array.isArray(r.warnings) ? r.warnings : [],
     };
 }
 
-function anyAdjacent(seatsA, seatsB, adjacent) {
-    for (const a of seatsA) {
-        for (const b of seatsB) {
-            if (adjacent[a] && adjacent[a].has(b)) return true;
-        }
-    }
-    return false;
-}
+// ── 채점 ────────────────────────────────────────────────
 
-/** 배치 하나의 벌점 합과 지키지 못한 조건 목록 */
-export function scoreArrangement(assignments, ctx) {
-    const c = ctx && ctx.ready ? ctx : makeContext(ctx || {});
+const rowText = (row) => `${row + 1}줄`;
+
+/**
+ * 배치 하나를 채점한다. detail이 true면 지킨/못 지킨 요청 목록(한국어 사유 포함)도 만든다.
+ * 채점 규칙은 이 함수 하나뿐이라 탐색 중 점수와 결과 안내가 어긋나지 않는다.
+ */
+function evaluate(assignments, c, detail) {
     const { geo, options } = c;
-    const unmet = [];
-    let total = 0;
-    const add = (type, seatIds, penalty, report = true) => {
-        total += penalty;
-        if (report) unmet.push({ type, seatIds });
+    const vec = ZERO();
+    const unmet = detail ? [] : null;
+    const satisfied = detail ? [] : null;
+    const emit = (list, type, tier, source, students, seatIds, reason) => {
+        list.push({ type, tier, source, students, seatIds, reason });
     };
 
-    const nameSeats = {};
-    const entries = Object.entries(assignments || {}).filter(([sid, st]) => st && geo.seatMap[sid]);
-    entries.forEach(([sid, st]) => {
-        (nameSeats[st.name] = nameSeats[st.name] || []).push(sid);
-    });
+    const nameSeats = new Map();
+    const entries = [];
+    for (const sid in assignments) {
+        const st = assignments[sid];
+        if (!st || !geo.seatMap[sid]) continue;
+        entries.push(sid);
+        const arr = nameSeats.get(st.name);
+        if (arr) arr.push(sid); else nameSeats.set(st.name, [sid]);
+    }
 
-    for (const [sid, st] of entries) {
+    let genderPairBad = 0;
+    let prevSeatBad = 0;
+    let prevPartnerBad = 0;
+    let seatedCount = 0;
+
+    for (const sid of entries) {
+        const st = assignments[sid];
         const row = geo.rowOf[sid];
-        if (c.first.has(st.name) && row !== 0) add('FORCE_FIRST', [sid], PENALTY.FORCE_FIRST);
-        if (c.front.has(st.name) && row > 1) add('FORCE_FRONT', [sid], PENALTY.FORCE_FRONT);
-        if (c.noBack.has(st.name) && geo.lastRow >= 1 && row === geo.lastRow) add('NO_BACK', [sid], PENALTY.NO_BACK);
-        if (c.preferBack.has(st.name) && geo.lastRow >= 2 && row < geo.lastRow - 1) add('PREFER_BACK', [sid], PENALTY.PREFER_BACK);
+        seatedCount++;
 
+        // T0: 교사가 정한 남/여 좌석
         const des = c.designations[sid];
-        if (des && des !== st.gender) add('DESIGNATION', [sid], PENALTY.DESIGNATION);
+        if (des) {
+            if (des !== st.gender) {
+                vec[0] += WEIGHT.DESIGNATION;
+                if (detail) emit(unmet, 'DESIGNATION', 0, 'designation', [st.name], [sid],
+                    `${st.name}: ${des}학생석 지정인데 ${st.gender ? `${st.gender}학생` : '성별 정보가 없는 학생'}이 앉았어요`);
+            } else if (detail) {
+                emit(satisfied, 'DESIGNATION', 0, 'designation', [st.name], [sid], `${st.name}: ${des}학생석 지정을 지켰어요`);
+            }
+        }
 
-        if (options.avoidPrevSeat && c.prevSeatOf[String(st.id)] === sid) add('PREV_SEAT', [sid], PENALTY.PREV_SEAT);
-    }
+        // T2/T3: 이름에 걸린 자리 규칙
+        const rs = c.byName.get(st.name);
+        if (rs) {
+            for (const it of rs) {
+                let bad;
+                let w;
+                let badText;
+                let okText;
+                if (it.type === 'FORCE_FIRST') {
+                    bad = row !== 0; w = WEIGHT.FORCE_FIRST;
+                    badText = `${st.name} 맨 앞줄 요청: ${rowText(row)}에 앉았어요`;
+                    okText = `${st.name} 맨 앞줄 요청: 1줄에 앉았어요`;
+                } else if (it.type === 'FORCE_FRONT') {
+                    bad = row > 1; w = WEIGHT.FORCE_FRONT;
+                    badText = `${st.name} 1~2줄 요청: ${rowText(row)}에 앉았어요`;
+                    okText = `${st.name} 1~2줄 요청: ${rowText(row)}에 앉았어요`;
+                } else if (it.type === 'NO_BACK') {
+                    bad = geo.lastRow >= 1 && row === geo.lastRow; w = WEIGHT.NO_BACK;
+                    badText = `${st.name} 뒷줄 금지: 맨 뒷줄(${rowText(row)})에 앉았어요`;
+                    okText = `${st.name} 뒷줄 금지: ${rowText(row)}에 앉았어요`;
+                } else if (it.type === 'PREFER_BACK') {
+                    bad = geo.lastRow >= 2 && row < geo.lastRow - 1; w = WEIGHT.PREFER_BACK;
+                    badText = `${st.name} 뒷자리 희망: ${rowText(row)}에 앉아 뒤 2줄이 아니에요`;
+                    okText = `${st.name} 뒷자리 희망: ${rowText(row)}에 앉았어요`;
+                } else continue;
+                if (bad) {
+                    vec[it.tier] += w;
+                    if (detail) emit(unmet, it.type, it.tier, it.source, [st.name], [sid], badText);
+                } else if (detail) {
+                    emit(satisfied, it.type, it.tier, it.source, [st.name], [sid], okText);
+                }
+            }
+        }
 
-    // 앙숙·단짝(이름 기준)
-    for (const [a, b] of c.avoidPairs) {
-        if (nameSeats[a] && nameSeats[b] && anyAdjacent(nameSeats[a], nameSeats[b], geo.adjacent)) {
-            add('AVOID_PAIR', [...nameSeats[a], ...nameSeats[b]], PENALTY.AVOID_PAIR);
+        // T4: 직전 좌석 반복
+        if (options.avoidPrevSeat) {
+            if (c.prevSeatOf[String(st.id)] === sid) {
+                vec[4] += WEIGHT.PREV_SEAT; prevSeatBad++;
+                if (detail) emit(unmet, 'PREV_SEAT', 4, 'option', [st.name], [sid], `${st.name} 이전 자리 피하기: 지난번과 같은 자리에 앉았어요`);
+            }
         }
     }
-    for (const [a, b] of c.forcePairs) {
-        if (nameSeats[a] && nameSeats[b] && !anyAdjacent(nameSeats[a], nameSeats[b], geo.adjacent)) {
-            add('FORCE_PAIR', [...nameSeats[a], ...nameSeats[b]], PENALTY.FORCE_PAIR);
+
+    // T1·T2·T3: 이름 쌍 규칙
+    for (const it of c.pairItems) {
+        const sa = nameSeats.get(it.names[0]);
+        const sb = nameSeats.get(it.names[1]);
+        if (!sa || !sb) continue;
+        const both = [...sa, ...sb];
+        const label = it.names.join('·');
+        if (it.type === 'AVOID_PAIR') {
+            let hit = null;
+            let hitPartner = false;
+            for (const a of sa) {
+                for (const b of sb) {
+                    if (geo.adjacent[a] && geo.adjacent[a].has(b)) {
+                        const isP = geo.partner[a].has(b);
+                        if (!hit || (isP && !hitPartner)) { hit = [a, b]; hitPartner = isP; }
+                    }
+                }
+            }
+            if (hit) {
+                vec[it.tier] += WEIGHT.AVOID_PAIR;
+                if (detail) emit(unmet, 'AVOID_PAIR', it.tier, it.source, it.names, hit,
+                    `${label} 짝 금지: ${hitPartner ? '짝으로 앉았어요' : '앞뒤·옆자리로 가까이 앉았어요'}`);
+            } else if (detail) {
+                emit(satisfied, 'AVOID_PAIR', it.tier, it.source, it.names, both, `${label} 짝 금지: 떨어져 앉았어요`);
+            }
+        } else {
+            let best = WEIGHT.FORCE_PAIR_APART;
+            let seatIds = both;
+            for (const a of sa) {
+                for (const b of sb) {
+                    const w = geo.partner[a] && geo.partner[a].has(b) ? 0
+                        : (geo.adjacent[a] && geo.adjacent[a].has(b) ? WEIGHT.FORCE_PAIR_ADJACENT_ONLY : WEIGHT.FORCE_PAIR_APART);
+                    if (w < best) { best = w; seatIds = [a, b]; }
+                }
+            }
+            if (best === 0) {
+                if (detail) emit(satisfied, 'FORCE_PAIR', it.tier, it.source, it.names, seatIds, `${label} 짝 희망: 짝으로 앉았어요`);
+            } else {
+                vec[it.tier] += best;
+                if (detail) emit(unmet, 'FORCE_PAIR', it.tier, it.source, it.names, seatIds,
+                    best === WEIGHT.FORCE_PAIR_ADJACENT_ONLY
+                        ? `${label} 짝 희망: 짝이 되지 못하고 앞뒤 자리`
+                        : `${label} 짝 희망: 서로 떨어져 앉았어요`);
+            }
         }
     }
 
-    // 인접한 두 좌석 단위 규칙(성별 섞기, 직전 짝 반복)
+    // T4·T5: 인접한 두 좌석 단위 규칙(성별 섞기, 직전 짝 반복)
     if (options.autoGenderMix || options.avoidPrevPartner) {
-        for (const [sid, st] of entries) {
-            geo.adjacent[sid].forEach((tid) => {
-                if (sid >= tid) return;
+        for (const sid of entries) {
+            const st = assignments[sid];
+            for (const tid of geo.adjacent[sid]) {
+                if (sid >= tid) continue;
                 const other = assignments[tid];
-                if (!other) return;
+                if (!other) continue;
                 const isPartner = geo.partner[sid].has(tid);
                 if (options.autoGenderMix && st.gender && st.gender === other.gender) {
-                    if (isPartner) add('SAME_GENDER_PAIR', [sid, tid], PENALTY.SAME_GENDER_PAIR);
-                    else add('SAME_GENDER_NEAR', [sid, tid], PENALTY.SAME_GENDER_NEAR, false);
+                    if (isPartner) {
+                        vec[4] += WEIGHT.SAME_GENDER_PAIR; genderPairBad++;
+                        if (detail) emit(unmet, 'SAME_GENDER_PAIR', 4, 'option', [st.name, other.name], [sid, tid],
+                            `${st.name}·${other.name} 자동 남녀: 같은 성별(${st.gender})이 짝이에요`);
+                    } else {
+                        vec[5] += WEIGHT.SAME_GENDER_NEAR;
+                    }
                 }
                 if (options.avoidPrevPartner && isPartner
                     && c.prevPartnerKeys.has([String(st.id), String(other.id)].sort().join('\u0000'))) {
-                    add('PREV_PARTNER', [sid, tid], PENALTY.PREV_PARTNER);
+                    vec[4] += WEIGHT.PREV_PARTNER; prevPartnerBad++;
+                    if (detail) emit(unmet, 'PREV_PARTNER', 4, 'option', [st.name, other.name], [sid, tid],
+                        `${st.name}·${other.name} 이전 짝 피하기: 지난번에도 짝이었어요`);
                 }
-            });
+            }
         }
     }
 
-    return { total, unmet };
+    if (detail) {
+        if (seatedCount > 0) {
+            const optionOk = (flag, bad, type, text) => {
+                if (flag && bad === 0) emit(satisfied, type, 4, 'option', [], [], text);
+            };
+            optionOk(options.autoGenderMix, genderPairBad, 'SAME_GENDER_PAIR', '자동 남녀: 같은 성별 짝이 없어요');
+            optionOk(options.avoidPrevSeat, prevSeatBad, 'PREV_SEAT', '이전 자리 피하기: 지난번과 같은 자리에 앉은 학생이 없어요');
+            optionOk(options.avoidPrevPartner, prevPartnerBad, 'PREV_PARTNER', '이전 짝 피하기: 지난번과 같은 짝이 없어요');
+        }
+        const order = (a, b) => a.tier - b.tier || a.type.localeCompare(b.type) || a.students.join(',').localeCompare(b.students.join(','));
+        unmet.sort(order);
+        satisfied.sort(order);
+    }
+
+    return { vec, unmet, satisfied };
 }
+
+/**
+ * 배치 하나의 점수와 지키지 못한 조건 목록.
+ * @returns {{total:number, vector:number[], unmet:object[], satisfied:object[]}}
+ */
+export function scoreArrangement(assignments, ctx) {
+    const c = ctx && ctx.ready ? ctx : makeContext(ctx || {});
+    const ev = evaluate(assignments || {}, c, true);
+    return { total: weightedScore(ev.vec), vector: ev.vec, unmet: ev.unmet, satisfied: ev.satisfied };
+}
+
+// ── 탐색 ────────────────────────────────────────────────
 
 function shuffle(arr, rng) {
     for (let i = arr.length - 1; i > 0; i--) {
@@ -189,23 +389,56 @@ function shuffle(arr, rng) {
     return arr;
 }
 
-/**
- * 자리 배치를 계산한다. 예외를 던지지 않는다.
- * @returns {{assignments: object, unplaced: object[], score: number, unmet: object[]}}
- */
+function emptyResult(input) {
+    return {
+        assignments: { ...((input && input.fixedAssignments) || {}) },
+        unplaced: Array.isArray(input?.students) ? input.students : [],
+        score: 0,
+        scoreVector: ZERO(),
+        unmet: [],
+        satisfied: [],
+        conflicts: [],
+        warnings: [],
+        summary: { total: 0, kept: 0, unmet: 0 },
+    };
+}
+
+/** 학생·좌석·규칙을 받아 자리 배치를 계산한다. 예외를 던지지 않는다. */
 export function solveArrangement(input) {
     try {
         return solveInner(input || {});
     } catch (e) {
         console.error(e);
-        const inp = input || {};
-        return {
-            assignments: { ...(inp.fixedAssignments || {}) },
-            unplaced: Array.isArray(inp.students) ? inp.students : [],
-            score: 0,
-            unmet: [],
-        };
+        return emptyResult(input);
     }
+}
+
+function summarize(unmet, satisfied) {
+    const count = (list) => list.filter((u) => u.tier <= 3).length;
+    const bad = count(unmet);
+    const ok = count(satisfied);
+    return { total: bad + ok, kept: ok, unmet: bad };
+}
+
+function unplacedWarning(list) {
+    if (!list || list.length === 0) return [];
+    const names = list.map((s) => s.name).join(', ');
+    return [`좌석이 부족해 ${list.length}명이 앉지 못했어요: ${names}`];
+}
+
+function finish(assignments, unplaced, ctx) {
+    const ev = evaluate(assignments, ctx, true);
+    return {
+        assignments,
+        unplaced,
+        score: weightedScore(ev.vec),
+        scoreVector: ev.vec,
+        unmet: ev.unmet,
+        satisfied: ev.satisfied,
+        conflicts: ctx.conflicts,
+        warnings: [...ctx.warnings, ...unplacedWarning(unplaced)],
+        summary: summarize(ev.unmet, ev.satisfied),
+    };
 }
 
 function solveInner(input) {
@@ -217,7 +450,7 @@ function solveInner(input) {
         designations = {},
         lastAssignments = {},
         options = {},
-        maxAttempts = 3000,
+        maxAttempts = 1200,
         rng = Math.random,
     } = input;
 
@@ -235,21 +468,21 @@ function solveInner(input) {
     const candidates = students.filter((st) => !fixedIds.has(String(st.id)));
 
     if (candidates.length === 0 || seats.length === 0) {
-        const sc = scoreArrangement(fixed, ctx);
-        return { assignments: { ...fixed }, unplaced: candidates, score: sc.total, unmet: sc.unmet };
+        return finish({ ...fixed }, candidates, ctx);
     }
 
     const freeSeats = seats.map((s) => s.id).filter((sid) => !fixed[sid]);
 
-    // 학생별 가중치(제약이 많은 학생을 먼저 앉힌다)
-    const inPair = new Set();
-    [...ctx.avoidPairs, ...ctx.forcePairs].forEach(([a, b]) => { inPair.add(a); inPair.add(b); });
+    // 학생별 가중치(제약이 많고 높은 단계 규칙이 걸린 학생부터 앉힌다)
     const weightOf = (st) => {
         let w = 0;
-        if (ctx.first.has(st.name)) w += 100;
-        if (ctx.front.has(st.name)) w += 50;
-        if (ctx.noBack.has(st.name)) w += 30;
-        if (inPair.has(st.name)) w += 20;
+        const scale = (ctx.tierOfName[st.name] ?? 9) <= 2 ? 2 : 1;
+        if (ctx.first.has(st.name)) w += 100 * scale;
+        if (ctx.front.has(st.name)) w += 50 * scale;
+        if (ctx.noBack.has(st.name)) w += 30 * scale;
+        if (ctx.avoidOf[st.name]) w += 40 * scale;
+        if (ctx.forceOf[st.name]) w += 20 * scale;
+        if (ctx.byName.get(st.name)?.some((it) => it.type === 'PREFER_BACK')) w += 5;
         return w;
     };
     const sortByWeight = (list) => {
@@ -267,18 +500,10 @@ function solveInner(input) {
         unplaced = sorted.slice(freeSeats.length);
     }
 
-    const avoidOf = {};
-    const forceOf = {};
-    const link = (map, a, b) => {
-        (map[a] = map[a] || new Set()).add(b);
-        (map[b] = map[b] || new Set()).add(a);
-    };
-    ctx.avoidPairs.forEach(([a, b]) => link(avoidOf, a, b));
-    ctx.forcePairs.forEach(([a, b]) => link(forceOf, a, b));
-
+    const { avoidOf, forceOf } = ctx;
     const attempts = Math.max(1, Math.floor(maxAttempts));
     let best = null;
-    let bestScore = Infinity;
+    let bestVec = null;
 
     for (let attempt = 0; attempt < attempts; attempt++) {
         const useRowRules = attempt < attempts * 0.7;
@@ -318,55 +543,81 @@ function solveInner(input) {
             };
 
             let idx = -1;
-            // 단짝이 이미 앉아 있으면 그 옆자리를 먼저 찾는다
+            // 단짝이 이미 앉아 있으면 그 짝 자리(없으면 앞뒤 자리)를 먼저 찾는다
             if (usePairRules && forceOf[st.name]) {
-                idx = remaining.findIndex((sid) => {
+                const near = (rel) => remaining.findIndex((sid) => {
                     if (!okSeat(sid, true)) return false;
                     for (const other of forceOf[st.name]) {
                         for (const os of nameSeat[other] || []) {
-                            if (geo.adjacent[sid].has(os)) return true;
+                            if (geo[rel][sid].has(os)) return true;
                         }
                     }
                     return false;
                 });
+                idx = near('partner');
+                if (idx === -1) idx = near('adjacent');
             }
             if (idx === -1) idx = remaining.findIndex((sid) => okSeat(sid, true));
             if (idx === -1) idx = remaining.findIndex((sid) => okSeat(sid, false));
-            if (idx === -1) idx = 0; // 지정 위반 벌점을 감수하고 아무 좌석에나 앉힌다
+            if (idx === -1) idx = 0; // 지정 위반을 감수하고 아무 좌석에나 앉힌다
 
             const sid = remaining.splice(idx, 1)[0];
             cur[sid] = st;
             (nameSeat[st.name] = nameSeat[st.name] || []).push(sid);
         }
 
-        const sc = scoreArrangement(cur, ctx).total;
-        if (sc < bestScore) {
-            bestScore = sc;
+        const vec = evaluate(cur, ctx, false).vec;
+        if (best === null || compareScore(vec, bestVec) < 0) {
+            bestVec = vec;
             best = cur;
-            if (sc === 0) break;
+            if (isZero(vec)) break;
         }
     }
 
-    // 국소 개선: 두 좌석(빈 좌석 포함)을 바꿔 점수가 내려갈 때만 받아들인다
-    if (best && bestScore > 0 && freeSeats.length >= 2) {
-        for (let i = 0; i < LOCAL_SEARCH_ITERATIONS && bestScore > 0; i++) {
+    // 국소 개선 1: 무작위 교환. 같은 점수(평지)로 가는 이동도 가끔 받아 막힘을 줄인다.
+    const swap = (a, b) => {
+        const sa = best[a];
+        const sb = best[b];
+        if (sb) best[a] = sb; else delete best[a];
+        if (sa) best[b] = sa; else delete best[b];
+    };
+    if (!isZero(bestVec) && freeSeats.length >= 2) {
+        const iterations = Math.max(LOCAL_SEARCH_MIN_ITERATIONS, seated.length * LOCAL_SEARCH_PER_STUDENT);
+        for (let i = 0; i < iterations && !isZero(bestVec); i++) {
             const a = freeSeats[Math.floor(rng() * freeSeats.length)];
             const b = freeSeats[Math.floor(rng() * freeSeats.length)];
             if (a === b || (!best[a] && !best[b])) continue;
-            const sa = best[a];
-            const sb = best[b];
-            if (sb) best[a] = sb; else delete best[a];
-            if (sa) best[b] = sa; else delete best[b];
-            const sc = scoreArrangement(best, ctx).total;
-            if (sc < bestScore) {
-                bestScore = sc;
+            swap(a, b);
+            const vec = evaluate(best, ctx, false).vec;
+            const cmp = compareScore(vec, bestVec);
+            if (cmp < 0 || (cmp === 0 && rng() < PLATEAU_RATE)) {
+                bestVec = vec;
             } else {
-                if (sa) best[a] = sa; else delete best[a];
-                if (sb) best[b] = sb; else delete best[b];
+                swap(a, b);
             }
         }
     }
 
-    const finalScore = scoreArrangement(best, ctx);
-    return { assignments: best, unplaced, score: finalScore.total, unmet: finalScore.unmet };
+    // 국소 개선 2: 모든 두 좌석 교환을 살펴 더 좋아지는 교환이 없을 때까지 반복(결정적)
+    for (let pass = 0; pass < 100 && !isZero(bestVec); pass++) {
+        let improved = false;
+        for (let i = 0; i < freeSeats.length; i++) {
+            for (let j = i + 1; j < freeSeats.length; j++) {
+                const a = freeSeats[i];
+                const b = freeSeats[j];
+                if (!best[a] && !best[b]) continue;
+                swap(a, b);
+                const vec = evaluate(best, ctx, false).vec;
+                if (compareScore(vec, bestVec) < 0) {
+                    bestVec = vec;
+                    improved = true;
+                } else {
+                    swap(a, b);
+                }
+            }
+        }
+        if (!improved) break;
+    }
+
+    return finish(best, unplaced, ctx);
 }
