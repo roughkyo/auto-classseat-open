@@ -1,6 +1,9 @@
 import React from 'react';
 import { motion as Motion, AnimatePresence } from 'framer-motion';
-import { X, BookOpen, Copy, Settings, Wand2, CheckCircle2, AlertTriangle, ShieldCheck, Trash2 } from 'lucide-react';
+import { X, BookOpen, Copy, Settings, Wand2, FileSpreadsheet, FolderOpen, AlertTriangle, ShieldCheck, Trash2 } from 'lucide-react';
+import { PLATFORM } from '@platform';
+
+const IS_LOCAL = PLATFORM === 'local';
 
 export function HelpModal({ isOpen, onClose }) {
     if (!isOpen) return null;
@@ -29,7 +32,7 @@ export function HelpModal({ isOpen, onClose }) {
                                 사용 설명서
                             </h2>
                             <p className="text-sm opacity-80 font-medium tracking-tight mt-2">
-                                단 하나의 통합 시트로 관리하는 스마트 자리 배치 가이드
+                                {IS_LOCAL ? '엑셀 파일 하나로 쓰는 스마트 자리 배치 가이드' : '단 하나의 통합 시트로 관리하는 스마트 자리 배치 가이드'}
                             </p>
                         </div>
                         <button
@@ -43,6 +46,55 @@ export function HelpModal({ isOpen, onClose }) {
                     {/* Content */}
                     <div className="flex-1 overflow-y-auto p-8 font-sans scrollbar-hide">
                         <div className="space-y-8">
+                            {IS_LOCAL ? (
+                                <>
+                            {/* Step 1 (로컬판) */}
+                            <section className="bg-gradient-to-br from-emerald-50 to-teal-50 p-6 rounded-3xl border-2 border-emerald-100/50">
+                                <div className="flex items-start gap-5">
+                                    <div className="w-12 h-12 bg-emerald-600 text-white rounded-2xl flex items-center justify-center font-black text-xl shrink-0 shadow-lg">
+                                        1
+                                    </div>
+                                    <div className="flex-1">
+                                        <h3 className="text-xl font-black text-gray-800 mb-3 flex items-center gap-2">
+                                            <FileSpreadsheet size={20} className="text-emerald-600" />
+                                            학생명렬.xlsx 채우기
+                                        </h3>
+                                        <p className="text-sm text-gray-700 leading-relaxed">
+                                            <strong className="text-emerald-700">자리배치_실행.bat</strong>와 같은 폴더의 <strong className="text-emerald-700">학생명렬.xlsx</strong>를 열어 학생을 입력하세요.
+                                            B열 학번, C열 이름, D열 성별, E열 특이사항, F열 비고이고, 학번이 빈 줄은 건너뛰어요.
+                                            규칙이 필요하면 <strong>hidden</strong> 탭에 적어요.
+                                        </p>
+                                    </div>
+                                </div>
+                            </section>
+
+                            {/* Step 2 (로컬판) */}
+                            <section className="bg-gradient-to-br from-teal-50 to-cyan-50 p-6 rounded-3xl border-2 border-teal-100/50">
+                                <div className="flex items-start gap-5">
+                                    <div className="w-12 h-12 bg-teal-600 text-white rounded-2xl flex items-center justify-center font-black text-xl shrink-0 shadow-lg">
+                                        2
+                                    </div>
+                                    <div className="flex-1">
+                                        <h3 className="text-xl font-black text-gray-800 mb-3 flex items-center gap-2">
+                                            <FolderOpen size={20} className="text-teal-600" />
+                                            고친 뒤 다시 불러오기
+                                        </h3>
+                                        <div className="bg-white/80 p-5 rounded-2xl border border-teal-100 space-y-2 text-[12px] text-gray-600 leading-relaxed">
+                                            <p>엑셀에서 저장한 뒤 왼쪽 패널의 <strong>시트 다시 불러오기</strong>를 누르면 새로고침 없이 반영돼요.</p>
+                                            <p>배치 결과는 <strong>기록저장</strong>을 누르면 <strong>자리배치_기록.xlsx</strong>에 새 탭으로 쌓이고, <strong>불러오기</strong>에서 다시 열 수 있어요. 학생명렬.xlsx는 고치지 않아요.</p>
+                                            <div className="flex gap-2 bg-amber-50 p-2 rounded-lg border border-amber-100 text-amber-800">
+                                                <AlertTriangle size={14} className="shrink-0 mt-0.5" />
+                                                <span>자리배치_기록.xlsx가 엑셀에서 열려 있으면 저장되지 않아요. 닫고 다시 저장하세요.</span>
+                                            </div>
+                                            <p>프로그램 창(검은 창)을 닫으면 프로그램이 끝나요. 다시 쓰려면 자리배치_실행.bat를 실행하세요.</p>
+                                        </div>
+                                    </div>
+                                </div>
+                            </section>
+
+                                </>
+                            ) : (
+                                <>
                             {/* Step 1 */}
                             <section className="bg-gradient-to-br from-indigo-50 to-blue-50 p-6 rounded-3xl border-2 border-indigo-100/50">
                                 <div className="flex items-start gap-5">
@@ -106,6 +158,9 @@ export function HelpModal({ isOpen, onClose }) {
                                 </div>
                             </section>
 
+                                </>
+                            )}
+
                             {/* Step 3 */}
                             <section className="bg-gradient-to-br from-blue-50 to-cyan-50 p-6 rounded-3xl border-2 border-blue-100/50">
                                 <div className="flex items-start gap-5">
@@ -119,7 +174,7 @@ export function HelpModal({ isOpen, onClose }) {
                                         </h3>
                                         <div className="space-y-3">
                                             <p className="text-sm text-gray-700 leading-relaxed">
-                                                시트에 학생명을 넣으면 즉시 반영됩니다. 이미지 저장 버튼을 누르면 <strong>내 컴퓨터로 결과가 바로 다운로드</strong>됩니다.
+                                                {IS_LOCAL ? '엑셀에 학생을 입력하고 다시 불러오면 반영됩니다.' : '시트에 학생명을 넣으면 즉시 반영됩니다.'} 이미지 저장 버튼을 누르면 <strong>내 컴퓨터로 결과가 바로 다운로드</strong>됩니다.
                                             </p>
                                             <div className="grid grid-cols-2 gap-3">
                                                 <div className="p-4 bg-white rounded-2xl border border-blue-100">
@@ -143,7 +198,11 @@ export function HelpModal({ isOpen, onClose }) {
                                     <div>
                                         <p className="text-sm font-black text-red-700 mb-1">공용 컴퓨터에서 썼다면</p>
                                         <p className="text-xs text-red-700/80 leading-relaxed font-medium">
-                                            설정 창 맨 아래의 <strong>이 기기 데이터 모두 지우기</strong>를 눌러 웹앱 주소, 토큰, 배치 기록을 지워 주세요. 시트에 저장된 내용은 그대로 남아요.
+                                            {IS_LOCAL ? (
+                                                <>설정 창의 <strong>이 기기 데이터 모두 지우기</strong>를 눌러 브라우저에 남은 배치 기록을 지워 주세요. 엑셀 파일의 내용은 그대로 남아요.</>
+                                            ) : (
+                                                <>설정 창 맨 아래의 <strong>이 기기 데이터 모두 지우기</strong>를 눌러 웹앱 주소, 토큰, 배치 기록을 지워 주세요. 시트에 저장된 내용은 그대로 남아요.</>
+                                            )}
                                         </p>
                                     </div>
                                 </div>

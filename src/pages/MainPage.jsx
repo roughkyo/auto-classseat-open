@@ -6,7 +6,7 @@ import {
     Wand2, Monitor, LayoutGrid, Users,
     Settings, CircleHelp, Sparkles, Database, Lock, RotateCcw,
     Layers, History, RefreshCw, Scissors, CloudUpload, CloudDownload, Image as ImageIcon,
-    Loader2, X, ChevronRight, CheckCircle2, Copy, ExternalLink, BookOpen, Volume2, VolumeX,
+    Loader2, X, ChevronRight, CheckCircle2, BookOpen, Volume2, VolumeX,
     KeyRound, AlertTriangle, ArrowUpToLine, ArrowDownToLine, Ban
 } from 'lucide-react';
 import confetti from 'canvas-confetti';
@@ -15,8 +15,7 @@ import html2canvas from 'html2canvas';
 
 import { SeatCard } from '../components/seat/SeatCard';
 import { HelpModal } from '../components/HelpModal';
-import { SettingsModal } from '../components/SettingsModal';
-import { api, ApiError } from '../services/api';
+import { api, ApiError, SettingsModal, DataSourceCard, PLATFORM } from '@platform';
 import { buildRules, summarizeNoteRules } from '../lib/noteParser';
 import { toast } from '../lib/toastStore';
 import { useSeatLogic } from '../hooks/useSeatLogic';
@@ -27,6 +26,31 @@ const SOUND_URLS = {
     firework: 'https://actions.google.com/sounds/v1/science_fiction/firework_rocket_launch.ogg',
     pop: 'https://actions.google.com/sounds/v1/cartoon/pop.ogg',
     success: 'https://actions.google.com/sounds/v1/human_voices/applause_moderate.ogg',
+};
+
+const IS_LOCAL = PLATFORM === 'local';
+
+// 플랫폼별 안내 문구
+const TEXT = IS_LOCAL ? {
+    loadFail: '엑셀 데이터를 불러오지 못했어요. 잠시 뒤 다시 시도해 주세요.',
+    reloaded: (n) => `엑셀을 다시 불러왔어요 · 학생 ${n}명`,
+    emptyStudents: '학생 명단이 비어 있어요. 학생명렬.xlsx에 학생을 입력한 뒤 시트 다시 불러오기를 눌러 주세요.',
+    reloadTitle: '학생명렬.xlsx에서 학생 명렬과 hidden 규칙을 다시 읽어 와요',
+    saved: (name) => (name ? `'${name}' 탭으로 자리배치_기록.xlsx에 저장했어요` : '자리배치_기록.xlsx에 저장했어요'),
+    saveFail: '기록을 저장하지 못했어요. 잠시 뒤 다시 시도해 주세요.',
+    saveButton: '기록저장',
+    historyDesc: '자리배치_기록.xlsx에 저장된 과거 기록을 확인하세요.',
+    historyEmpty: '저장된 기록이 없어요. 기록저장을 누르면 여기에 쌓여요.',
+} : {
+    loadFail: '시트 데이터를 불러오지 못했어요. 잠시 뒤 다시 시도해 주세요.',
+    reloaded: (n) => `시트를 다시 불러왔어요 · 학생 ${n}명`,
+    emptyStudents: '학생 명단이 비어 있어요. 설정에서 시트를 연결해 주세요.',
+    reloadTitle: '시트에서 학생 명렬과 hidden 규칙을 다시 읽어 와요',
+    saved: (name) => (name ? `'${name}' 시트에 저장했어요` : '시트에 저장했어요'),
+    saveFail: '시트에 저장하지 못했어요. 잠시 뒤 다시 시도해 주세요.',
+    saveButton: '시트저장',
+    historyDesc: '구글 시트에 저장된 과거 기록을 확인하세요.',
+    historyEmpty: '저장된 기록이 없어요. 시트저장을 누르면 여기에 쌓여요.',
 };
 
 const errorMessage = (e, fallback) => (e instanceof ApiError ? e.message : fallback);
@@ -57,7 +81,8 @@ export default function MainPage() {
     } = useStore();
 
     const { solveArrangement } = useSeatLogic();
-    const configured = api.isConfigured();
+    // 로컬판은 설정이 없으므로 항상 '설정됨'. 엑셀 파일 문제는 불러오기 오류 배너가 알려 준다.
+    const configured = IS_LOCAL || api.isConfigured();
 
     // --- 사운드: 처음 재생할 때 만들고 계속 재사용 ---
     const playBeep = () => {
@@ -104,7 +129,7 @@ export default function MainPage() {
 
     // --- 데이터 불러오기(처음, 설정 저장 뒤, 다시 시도에서 공용) ---
     const loadData = useCallback(async () => {
-        if (!api.isConfigured()) {
+        if (!IS_LOCAL && !api.isConfigured()) {
             setStudents([]);
             setHiddenRules(null);
             setLoadError(null);
@@ -122,10 +147,15 @@ export default function MainPage() {
             st.setStudentCount(list.length);
             st.syncStudents(list);
             if (list.length > 0 && st.seats.length === 0) st.resetLayout(list.length);
-            return { ok: true, count: list.length };
+            const warnings = Array.isArray(data.warnings) ? data.warnings : [];
+            if (warnings.length > 0) {
+                const more = warnings.length > 3 ? ` (외 ${warnings.length - 3}건)` : '';
+                toast.warning(warnings.slice(0, 3).join(' / ') + more);
+            }
+            return { ok: true, count: list.length, warned: warnings.length > 0 };
         } catch (e) {
             console.error('Init Error', e);
-            const message = errorMessage(e, '시트 데이터를 불러오지 못했어요. 잠시 뒤 다시 시도해 주세요.');
+            const message = errorMessage(e, TEXT.loadFail);
             setLoadError(message);
             return { ok: false, message };
         } finally {
@@ -135,12 +165,13 @@ export default function MainPage() {
 
     // 시트를 고친 뒤 새로고침 없이 최신 명단·hidden 규칙을 다시 읽는다.
     const handleReloadSheet = useCallback(async () => {
-        if (!api.isConfigured()) {
+        if (!IS_LOCAL && !api.isConfigured()) {
             setShowSettingsModal(true);
             return;
         }
         const result = await loadData();
-        if (result?.ok) toast.success(`시트를 다시 불러왔어요 · 학생 ${result.count}명`);
+        if (result?.ok && result.count > 0) toast.success(TEXT.reloaded(result.count));
+        else if (result?.ok) toast.info(TEXT.emptyStudents);
         else if (result) toast.error(result.message);
     }, [loadData]);
 
@@ -177,7 +208,7 @@ export default function MainPage() {
     const handleShuffle = async () => {
         if (loading) return;
         if (students.length === 0) {
-            toast.info('학생 명단이 비어 있어요. 설정에서 시트를 연결해 주세요.');
+            toast.info(TEXT.emptyStudents);
             return;
         }
         if (seats.length === 0) {
@@ -307,10 +338,10 @@ export default function MainPage() {
         try {
             setActionLoading('sheet');
             const { sheetName } = await api.saveToSheet(assignments, fixedSeats);
-            toast.success(sheetName ? `'${sheetName}' 시트에 저장했어요` : '시트에 저장했어요');
+            toast.success(TEXT.saved(sheetName));
         } catch (e) {
             console.error(e);
-            toast.error(errorMessage(e, '시트에 저장하지 못했어요. 잠시 뒤 다시 시도해 주세요.'));
+            toast.error(errorMessage(e, TEXT.saveFail));
         } finally {
             setActionLoading(null);
         }
@@ -345,10 +376,14 @@ export default function MainPage() {
                 if (master && seatIds.has(item.seatId)) newAssignments[item.seatId] = master;
                 else missed += 1;
             });
+            if (Object.keys(newAssignments).length === 0) {
+                toast.error('불러온 기록의 학생이 지금 명단에 없어요. 명단이 바뀌었는지 확인해 주세요.');
+                return;
+            }
             setAssignments(newAssignments);
             setShowHistory(false);
-            toast.success(`'${sheetName}' 배치를 불러왔어요`);
-            if (missed > 0) toast.warning(`${missed}명은 현재 명단이나 좌석과 맞지 않아 건너뛰었어요`);
+            if (missed > 0) toast.warning(`'${sheetName}' 배치를 불러왔어요 · ${missed}명은 지금 명단에 없어 비워 뒀어요`);
+            else toast.success(`'${sheetName}' 배치를 불러왔어요`);
         } catch (e) {
             console.error(e);
             toast.error(errorMessage(e, '배치를 불러오지 못했어요.'));
@@ -384,10 +419,6 @@ export default function MainPage() {
 
     const selectedStudent = assignments[selectedSeatId];
     const seatMismatch = !dataLoading && !loadError && students.length > 0 && seats.length !== students.length;
-
-    const handleCopySheet = (url) => {
-        window.open(url, '_blank', 'noopener,noreferrer');
-    };
 
     return (
         <div className="h-screen flex flex-col bg-gray-50 overflow-hidden font-sans select-none">
@@ -456,27 +487,8 @@ export default function MainPage() {
 
             <div className="flex flex-1 overflow-hidden">
                 <aside className="w-72 bg-white border-r flex flex-col p-4 gap-6 shrink-0 shadow-inner z-20 overflow-y-auto">
-                    {/* 스프레드시트 복사 섹션 */}
-                    <section className="bg-gradient-to-br from-indigo-50 to-blue-50 p-5 rounded-[2rem] border-2 border-indigo-100/50 shadow-sm">
-                        <h3 className="text-[10px] font-black text-indigo-400 uppercase mb-4 flex items-center gap-2 tracking-[0.2em] px-1">
-                            <Copy size={12} /> Spreadsheet Setup
-                        </h3>
-                        <div className="space-y-3">
-                            <p className="text-[11px] text-gray-500 font-bold px-1 leading-relaxed">
-                                아래 버튼을 눌러 통합 시트를 본인 계정으로 복사하세요.
-                            </p>
-                            <button
-                                onClick={() => handleCopySheet('https://docs.google.com/spreadsheets/d/1-IuFlQmj298CtcRwG8sQZnkTR0pes6bePU_OFdCuuY8/copy')}
-                                className="w-full py-3.5 bg-white hover:bg-slate-50 text-indigo-700 border-2 border-indigo-200 rounded-2xl font-black text-xs flex items-center justify-center gap-2 transition-all shadow-sm active:scale-95 group"
-                            >
-                                <ExternalLink size={16} className="text-indigo-500 group-hover:rotate-12 transition-transform" />
-                                통합 스프레드시트 복사
-                            </button>
-                            <div className="flex items-center gap-2 px-1 text-[9px] text-indigo-400 font-bold">
-                                <CheckCircle2 size={10} /> 학생명렬 + hidden + 결과보관
-                            </div>
-                        </div>
-                    </section>
+                    {/* 데이터 출처 안내(웹: 시트 복사, 로컬: 엑셀 파일) */}
+                    <DataSourceCard />
 
                     <section>
                         <h3 className="text-xs font-bold text-gray-400 uppercase mb-3 flex items-center gap-2 tracking-widest">
@@ -514,7 +526,7 @@ export default function MainPage() {
                                 type="button"
                                 onClick={handleReloadSheet}
                                 disabled={dataLoading || !!actionLoading}
-                                title="시트에서 학생 명렬과 hidden 규칙을 다시 읽어 와요"
+                                title={TEXT.reloadTitle}
                                 className="w-full py-2 bg-white text-gray-700 border border-gray-200 rounded-lg font-bold text-xs flex items-center justify-center gap-2 hover:bg-gray-50 transition-all shadow-sm active:scale-95 disabled:opacity-50"
                             >
                                 <RefreshCw size={14} className={cn("text-indigo-500", dataLoading && "animate-spin")} />
@@ -535,7 +547,7 @@ export default function MainPage() {
                                     className="py-2 bg-white text-gray-700 border border-gray-200 rounded-lg font-bold text-xs flex items-center justify-center gap-2 hover:bg-gray-50 transition-all shadow-sm active:scale-95"
                                 >
                                     {actionLoading === 'sheet' ? <Loader2 size={14} className="animate-spin" /> : <CloudUpload size={14} className="text-green-500" />}
-                                    시트저장
+                                    {TEXT.saveButton}
                                 </button>
                                 <button
                                     onClick={handleOpenHistory}
@@ -679,7 +691,7 @@ export default function MainPage() {
                                     <div className="p-6 bg-gradient-to-r from-indigo-600 to-blue-600 text-white flex justify-between items-center">
                                         <div>
                                             <h2 className="text-xl font-black">지난 배치 불러오기</h2>
-                                            <p className="text-xs opacity-70 font-medium tracking-tight">구글 시트에 저장된 과거 기록을 확인하세요.</p>
+                                            <p className="text-xs opacity-70 font-medium tracking-tight">{TEXT.historyDesc}</p>
                                         </div>
                                         <button onClick={() => setShowHistory(false)} className="p-2 hover:bg-white/20 rounded-full transition-colors">
                                             <X size={20} />
@@ -705,7 +717,7 @@ export default function MainPage() {
                                             </button>
                                         )) : (
                                             <div className="h-40 flex flex-col items-center justify-center text-gray-400 italic text-sm">
-                                                저장된 기록이 없어요. 시트저장을 누르면 여기에 쌓여요.
+                                                {TEXT.historyEmpty}
                                             </div>
                                         )}
                                     </div>

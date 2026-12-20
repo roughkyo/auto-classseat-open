@@ -31,3 +31,7 @@ dist-ssr
 .firebase/
 firebase-debug.log*
 save/
+
+# Local edition build outputs
+release/
+dist-local/
